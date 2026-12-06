@@ -96,9 +96,15 @@ fn wrap(component: Result<Option<JsRef>, JsError>, kind: ComponentKind) -> Resul
     }
 }
 
-/// A `ctx.ui.custom()` call: show the component until its `done` callback delivers a result.
+/// The component shown for a custom UI request.
+pub enum CustomView {
+    JavaScript(ComponentFactory),
+    Native { id: u64, component: Box<dyn Component + Send> },
+}
+
+/// Show the component until its `done` channel delivers a result.
 pub struct CustomRequest {
-    pub factory: ComponentFactory,
+    pub view: CustomView,
     /// Show it as an overlay above the editor instead of replacing the editor.
     pub overlay: bool,
     /// Upstream `OverlayOptions`, as given.

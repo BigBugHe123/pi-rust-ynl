@@ -12,7 +12,22 @@ use tokio::sync::oneshot;
 use super::extension_view::{dispose, overlay_options};
 use super::mode::InteractiveMode;
 use crate::extensions::autocomplete::JsAutocompleteProvider;
+use crate::extensions::component::CustomView;
 use crate::extensions::{ComponentFactory, CustomRequest, JsComponent};
+
+struct NativePanel(Box<dyn pi_tui::Component + Send>);
+
+impl pi_tui::Component for NativePanel {
+    fn render(&mut self, width: usize) -> Vec<String> {
+        self.0.render(width)
+    }
+    fn handle_input(&mut self, data: &str) {
+        self.0.handle_input(data);
+    }
+    fn handles_input(&self) -> bool {
+        self.0.handles_input()
+    }
+}
 
 /// What extensions read about an overlay without waiting for the UI thread.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -48,21 +63,29 @@ impl InteractiveMode {
     pub(super) fn show_extension_custom(&self, request: CustomRequest, sender: oneshot::Sender<Result<Value, String>>) {
         let saved_text = self.current_editor_text();
         self.spawn(move |mode| async move {
-            let CustomRequest { factory, overlay, overlay_options: options, done, handle_key, blocked } = request;
-            let js = match factory.create_async().await {
-                Ok(js) => Rc::new(RefCell::new(js)),
-                Err(error) => {
-                    let _ = sender.send(Err(error));
-                    return;
-                }
+            let CustomRequest { view, overlay, overlay_options: options, done, handle_key, blocked } = request;
+            let (view, js, factory, overlay_id): (ComponentRef, _, _, _) = match view {
+                CustomView::JavaScript(factory) => match factory.create_async().await {
+                    Ok(js) => {
+                        let js = Rc::new(RefCell::new(js));
+                        let id = factory.id();
+                        (js.clone(), Some(js), Some(factory), id)
+                    }
+                    Err(error) => {
+                        let _ = sender.send(Err(error));
+                        return;
+                    }
+                },
+                CustomView::Native { id, component } => (pi_tui::component(NativePanel(component)), None, None, id),
             };
-            let view: ComponentRef = js.clone();
-            let overlay_id = factory.id();
             let close: Rc<dyn Fn()> = if overlay {
-                let options = custom_overlay_options(options.as_ref(), &js.borrow());
+                let options = js.as_ref().map_or_else(
+                    || overlay_options(options.as_ref()),
+                    |js| custom_overlay_options(options.as_ref(), &js.borrow()),
+                );
                 let handle = mode.tui().show_overlay(view, options);
                 let remove = mode.track_extension_overlay(overlay_id, handle.clone(), js.clone(), blocked);
-                if let Some(key) = handle_key {
+                if let (Some(key), Some(factory)) = (handle_key, factory) {
                     mode.register_extension_overlay(overlay_id, handle);
                     let _ = factory.invoke_callback(key, json!(overlay_id)).await;
                 }
@@ -76,7 +99,9 @@ impl InteractiveMode {
             mode.unregister_extension_overlay(overlay_id);
             if !overlay {
                 mode.set_extension_editor_text(&saved_text);
-                dispose(&js);
+                if let Some(js) = &js {
+                    dispose(js);
+                }
             }
             mode.request_render();
             let _ = sender.send(Ok(result));
@@ -90,7 +115,7 @@ impl InteractiveMode {
         &self,
         id: u64,
         handle: OverlayHandle,
-        js: Rc<RefCell<JsComponent>>,
+        js: Option<Rc<RefCell<JsComponent>>>,
         blocked: Option<(BlockedKind, String)>,
     ) -> Rc<dyn Fn()> {
         // An overlay stays blocked until `done`, also while `setHidden` hides it.
@@ -115,7 +140,9 @@ impl InteractiveMode {
             if let Some(source) = &source {
                 mode.set_blocked_status(source, None);
             }
-            dispose(&js);
+            if let Some(js) = &js {
+                dispose(js);
+            }
         });
         self.extensions_state().overlay_removers.push((id, remove.clone()));
         remove

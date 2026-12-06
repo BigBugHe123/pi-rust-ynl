@@ -89,13 +89,21 @@ impl ExtensionRunner {
     /// Register the tools of every extension with the session, replacing earlier ones.
     pub(crate) fn sync_tools(&self) {
         let Some(session) = self.session() else { return };
-        let registry = self.registry().clone();
+        let registry = self.registry();
         let mut by_path: BTreeMap<String, Vec<SharedTool>> = BTreeMap::new();
         let this = self.this();
+        let libraries = lock(&self.libraries);
         for descriptor in &registry.tools {
+            if libraries.iter().any(|plugin| plugin.path == descriptor.extension_path) {
+                continue;
+            }
             let tool: SharedTool = Arc::new(ExtensionTool::new(&this, descriptor.clone()));
             by_path.entry(descriptor.extension_path.clone()).or_default().push(tool);
         }
+        for plugin in libraries.iter() {
+            by_path.insert(plugin.path.clone(), plugin.tools());
+        }
+        drop(libraries);
         for (path, tools) in self.inline_tools() {
             by_path.entry(path).or_default().extend(tools);
         }
@@ -114,7 +122,7 @@ impl ExtensionRunner {
     /// Remove this runner's tools from its session, before it shuts down for a reload.
     pub(crate) fn remove_tools(&self) {
         let Some(session) = self.session() else { return };
-        let registry = self.registry().clone();
+        let registry = self.registry();
         let paths = std::mem::take(&mut *lock(&self.tool_paths));
         for path in paths {
             let source = ToolSource::extension(path.clone(), registry.source_of(&path));

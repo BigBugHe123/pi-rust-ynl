@@ -458,7 +458,7 @@ impl AgentSession {
         if runner.registry().command(name).is_none() {
             return false;
         }
-        matches!(runner.call_json("runCommand", vec![json!(name), json!(args)]).await, Ok(Value::Bool(true)))
+        runner.run_command(name, args).await
     }
 
     /// Upstream `_throwIfExtensionCommand`: extension commands run, they are never queued.

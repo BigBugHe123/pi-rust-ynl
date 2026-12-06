@@ -106,6 +106,9 @@ pub(crate) fn dispatch_sync(runner: &ExtensionRunner, args: Vec<HostValue>) -> R
 
 pub(crate) async fn dispatch_async(runner: Arc<ExtensionRunner>, args: Vec<HostValue>) -> Result<HostValue, JsError> {
     let (op, args) = split(args)?;
+    if let Some(kind) = op.strip_prefix("library.") {
+        return super::library::dispatch(&runner, kind, args).await;
+    }
     if let Some(name) = op.strip_prefix("resources.") {
         return super::ops_sdk_resources::run(runner, name, args).await;
     }

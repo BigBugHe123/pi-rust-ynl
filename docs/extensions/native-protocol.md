@@ -1,12 +1,12 @@
 # Native extension protocol
 
-Created 2026-10-29. Last updated 2026-11-02.
+Created 2026-10-29. Last updated 2026-12-06.
 
-A native extension is a program that pi starts as a child process. pi and the child exchange JSON-RPC 2.0 messages. The built-in bridge (`crates/pi-coding-agent/src/extensions/js/native*.js`) runs in the extension runtime and maps each message onto the `pi` and `ctx` objects of the JavaScript extension API. The Rust SDK is `crates/pi-ext-sdk` in `yannelli/pi-rust-extensions`.
+Pi loads native extensions as executable programs or shared libraries. An executable runs as a child process and exchanges JSON-RPC 2.0 messages with the built-in bridge (`crates/pi-coding-agent/src/extensions/js/native*.js`). A shared library runs in-process through the Rust extension backend. Both paths can use `crates/pi-ext-sdk`. Shared libraries can export the ABI with `crates/pi-ext-abi` from the `pi-rust-extensions` workspace.
 
-## Manifest
+## Executable manifest
 
-A package declares native extensions in `package.json`:
+A package declares executable extensions in `package.json`:
 
 ```json
 {
@@ -23,6 +23,120 @@ A package declares native extensions in `package.json`:
 - `args` and `env` are optional. pi adds `env` to its own environment.
 - Each entry loads as one extension. Its extension path is `native:<package name>/<args[0] or file name>`.
 - `--extension <file>` and the settings `extensions` list also accept an executable file that is not `.ts` or `.js`. Its path is `native:<file name>`.
+
+## In-process Rust extensions
+
+Build the library with `cargo build --locked -p pi-ext-todo --lib --features abi` in
+`pi-rust-extensions`. For a local installation, put the package under the
+agent's `extensions` directory and place the library beside its `package.json`.
+
+```json
+{
+  "name": "@pi-rust-extensions/todo",
+  "pi": {
+    "extensions": ["libpi_ext_todo.so"]
+  }
+}
+```
+
+Use the library file for the host's platform. To load a library file outside
+an installed package, pass its path with `pi --extension <file>`.
+
+| Platform | Library produced by a debug build with `abi` |
+| --- | --- |
+| Linux | `target/debug/libpi_ext_todo.so` |
+| macOS | `target/debug/libpi_ext_todo.dylib` |
+| Windows | `target/debug/pi_ext_todo.dll` |
+
+Build the host and library for the same OS and CPU architecture. On Linux, use a
+dynamically linked host and a library built for the same libc, such as
+`x86_64-unknown-linux-gnu` for both. The statically linked Linux musl release
+builds support native executables through `pi.native`. The library runs with
+the host's process privileges. Only load libraries you trust.
+
+The host opens the configured library path and resolves the required C entry
+points below. The library registers a function table for each tool, and the
+host matches each table by tool name at registration time. At execution the
+host passes the tool's assigned key, the call ID and the JSON argument object.
+
+```c
+#include <stddef.h>
+#include <stdint.h>
+
+typedef struct { const uint8_t *ptr; size_t len; } PiExtBytes;
+typedef struct { uint64_t instance; size_t index; } PiExtToolKey;
+typedef struct { uint64_t instance; uint64_t id; } PiExtStep;
+typedef struct { uint32_t status; PiExtBytes payload; } PiExtPollResult;
+typedef void (*PiExtFree)(PiExtBytes);
+typedef int32_t (*PiExtEmit)(uintptr_t context, uint32_t kind, uint64_t id,
+                            PiExtBytes method, PiExtBytes payload);
+typedef struct {
+    PiExtToolKey key;
+    PiExtStep (*execute)(PiExtToolKey key, PiExtBytes call_id,
+                          PiExtBytes args, PiExtFree free_args);
+    PiExtPollResult (*poll)(PiExtStep step);
+    void (*cancel)(PiExtStep step);
+    void (*destroy)(PiExtStep step);
+    int32_t (*set_waker)(PiExtStep step, uint64_t token);
+    PiExtFree free_result;
+} PiExtTool;
+typedef int32_t (*PiExtRegister)(uintptr_t context, PiExtBytes name,
+                                PiExtTool tool);
+
+uint64_t pi_ext_start(PiExtBytes agent_dir, PiExtBytes cwd,
+                      PiExtEmit emit, uintptr_t context);
+int32_t pi_ext_register_tools(uint64_t instance, PiExtRegister register_tool,
+                              uintptr_t context);
+int32_t pi_ext_send(uint64_t instance, uint32_t kind, uint64_t id,
+                    PiExtBytes method, PiExtBytes payload);
+int32_t pi_ext_close(uint64_t instance);
+```
+
+- `pi_ext_start` returns zero on failure. A nonzero handle belongs to one
+  session instance. The emit callback may run on the plugin worker thread.
+  Its context must remain live until `pi_ext_close` returns.
+- The host obtains function tables with `pi_ext_register_tools` and matches
+  them to the declarations from the SDK `initialize` handshake. Registration
+  invokes the callback synchronously. The callback's context and its borrowed
+  UTF-8 tool names are valid for the duration of their calls.
+- `execute` borrows the UTF-8 call ID until it returns, and takes ownership
+  of the JSON argument buffer. It must call `free_args` exactly once, including
+  on rejection. A zero step ID indicates rejection.
+- The host installs a nonzero wake token. A plugin with a result already
+  available must emit a wake when the token is installed. Wakes may arrive
+  from the plugin worker and carry the token in the emit callback's `id`.
+  On a wake, the host calls `poll`. Status 0 means pending with a null buffer,
+  1 means success with a JSON tool result, and 2 means failure with a JSON
+  error. The host releases each non-null result buffer through `free_result`.
+  The SDK sends `tool.update` notifications before the terminal wake.
+- The host calls `cancel` to signal cancellation and `destroy` once to release
+  the handle. It serializes operations on each step. A wake racing with
+  destruction may still arrive, so each wake token is unique within the
+  host session.
+- Control message kinds are request (0), notification (1), success (2), error
+  (3), request cancellation (4), worker closed (5), and tool wake (6).
+  Requests and notifications carry a UTF-8 method and JSON parameters.
+  Tool execution is available through the registered `execute` function.
+  Result and cancellation messages identify the request by ID. Worker closed and
+  tool wake carry empty buffers. Control message buffers are borrowed until
+  the receiving function returns. An ABI control call or callback returns
+  zero when it accepts the message.
+- The SDK builds and runs each extension on its own Tokio worker. The host
+  copies callback data into its own queue. Loading and joining a plugin run
+  on dedicated OS threads so a slow startup or shutdown does not block the
+  host's Tokio executor. Tool entry points enqueue work or read state and
+  must return promptly.
+- Closing an instance rejects new calls, joins its worker and ends all
+  callbacks. The host retains the callback context until close returns.
+  The library remains mapped until the host exits.
+
+The in-process backend calls initially registered tools through the C ABI
+function tables and reuses the SDK host handlers for commands, events and
+registrations. A library can optionally export
+`int32_t pi_ext_run_command(PiExtBytes argv)` for commands that need their own
+process. Its borrowed JSON array begins with the library path followed by
+the command arguments. Pi passes the launcher executable and library path in
+`initialize.extensionRunner`, which the SDK uses to start that process.
 
 ## Transport
 

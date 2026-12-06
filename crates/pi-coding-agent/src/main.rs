@@ -644,6 +644,16 @@ fn main() {
     }
     let raw: Vec<String> = std::env::args().skip(1).collect();
     let driver = std::thread::Builder::new().name("main".into()).stack_size(STACK_SIZE).spawn(move || {
+        #[cfg(any(unix, windows))]
+        if let Some(result) = pi_coding_agent::extensions::run_extension_command(&raw) {
+            match result {
+                Ok(code) => std::process::exit(code),
+                Err(error) => {
+                    eprintln!("Error: {error:#}");
+                    std::process::exit(1);
+                }
+            }
+        }
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_stack_size(STACK_SIZE)

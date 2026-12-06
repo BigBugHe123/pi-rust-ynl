@@ -83,6 +83,11 @@ pub fn read_pi_manifest(package_json: &Path) -> Option<PiManifest> {
 /// The extension entry that stands for a package's `pi.native` programs.
 pub const NATIVE_MANIFEST_ENTRY: &str = "package.json";
 
+/// Whether a path has a supported shared library suffix.
+pub fn is_native_library(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ["so", "dylib", "dll"].iter().any(|suffix| ext.eq_ignore_ascii_case(suffix)))
+}
+
 /// One `pi.native` entry of a `package.json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct NativeEntry {

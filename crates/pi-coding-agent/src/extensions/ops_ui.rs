@@ -217,7 +217,12 @@ pub(crate) async fn custom(runner: &ExtensionRunner, target: u64, id: u64, optio
     let (sender, done) = tokio::sync::oneshot::channel();
     lock(&runner.custom_done).insert(id, sender);
     let request = CustomRequest {
-        factory: ComponentFactory::new(&runner.this(), id, target, ComponentKind::Custom),
+        view: super::component::CustomView::JavaScript(ComponentFactory::new(
+            &runner.this(),
+            id,
+            target,
+            ComponentKind::Custom,
+        )),
         overlay: options["overlay"].as_bool().unwrap_or(false),
         overlay_options: options.get("overlayOptions").filter(|value| !value.is_null()).cloned(),
         done,

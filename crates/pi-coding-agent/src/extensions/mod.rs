@@ -53,3 +53,6 @@ pub use runner::{
 pub use session::{LoadOptions, LoadedExtensions, load_extensions};
 pub use tool::ExtensionTool;
 pub use tui_hooks::{MESSAGE_DISPLAY_LIMIT, TerminalInputVerdict, ToolRenderRequest, ToolRendererInfo};
+
+mod library;
+pub use library::run_extension_command;

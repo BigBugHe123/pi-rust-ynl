@@ -11,6 +11,7 @@ use pi_coding_agent::extension_ui::{
     WidgetPlacement, WorkingIndicatorOptions,
 };
 use pi_coding_agent::extensions::autocomplete::JsAutocompleteProvider;
+use pi_coding_agent::extensions::component::CustomView;
 use pi_coding_agent::extensions::{ComponentFactory, CustomRequest, ExtensionBindings};
 use pi_coding_agent::model_resolver::ScopedModel;
 use pi_tui::autocomplete::{AutocompleteProvider, AutocompleteSuggestions, SuggestionOptions};
@@ -154,7 +155,10 @@ impl ExtensionUi for NativeUi {
         // pi-js starts each later host op only after this op's first poll returns, so block only after a yield:
         // the panel's `ui.resize` write to the child is such an op.
         tokio::task::yield_now().await;
-        let mut component = request.factory.create_async().await.map_err(|error| raw_diagnostic(&error))?;
+        let CustomView::JavaScript(factory) = request.view else {
+            return Err(raw_diagnostic("the executable bridge did not supply a JavaScript factory"));
+        };
+        let mut component = factory.create_async().await.map_err(|error| raw_diagnostic(&error))?;
         // This runs in a spawned host op, where a panic would leave the command waiting forever.
         let rendered = tokio::task::block_in_place(|| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

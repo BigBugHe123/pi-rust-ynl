@@ -89,6 +89,7 @@ pub struct ExtensionRunner {
     cwd: PathBuf,
     agent_dir: PathBuf,
     pub(crate) registry: RwLock<Registry>,
+    pub(super) libraries: Mutex<Vec<Arc<super::library::Plugin>>>,
     session: RwLock<Weak<AgentSession>>,
     pub(crate) targets: Mutex<HashMap<u64, Weak<AgentSession>>>,
     pub(crate) sdk: super::ops_sdk::SdkState,
@@ -203,6 +204,7 @@ impl ExtensionRunner {
                 cwd: cwd.clone(),
                 agent_dir,
                 registry: RwLock::default(),
+                libraries: Mutex::default(),
                 session: RwLock::new(Weak::new()),
                 targets: Mutex::default(),
                 sdk: Default::default(),
@@ -324,7 +326,16 @@ impl ExtensionRunner {
 
     /// Load extension files in order. Failures are kept as [`Self::load_errors`].
     pub async fn load_entries(&self, entries: &[super::loader::LoadEntry]) {
-        let entries: Vec<Value> = entries.iter().map(super::loader::LoadEntry::to_json).collect();
+        for entry in entries.iter().filter(|entry| entry.is_library()) {
+            let result = super::library::Plugin::load(self, entry).await;
+            match result {
+                Ok(plugin) => lock(&self.libraries).push(Arc::new(plugin)),
+                Err(error) => lock(&self.load_errors)
+                    .push(ExtensionLoadError { path: entry.path.clone(), error: format!("{error:#}") }),
+            }
+        }
+        let entries: Vec<Value> =
+            entries.iter().filter(|entry| !entry.is_library()).map(super::loader::LoadEntry::to_json).collect();
         let errors = match self.call_json("load", vec![Value::Array(entries)]).await {
             Ok(Value::Array(errors)) => errors
                 .iter()
@@ -348,12 +359,17 @@ impl ExtensionRunner {
         self.registry().extensions.iter().map(|extension| extension.path.clone()).collect()
     }
 
-    pub fn registry(&self) -> std::sync::RwLockReadGuard<'_, Registry> {
-        self.registry.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+    pub fn registry(&self) -> Registry {
+        let registry = self.registry.read().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+        super::library::merge_registry(registry, &lock(&self.libraries))
+    }
+
+    pub(crate) async fn run_command(&self, name: &str, args: &str) -> bool {
+        matches!(self.call_json("runCommand", vec![json!(name), json!(args)]).await, Ok(Value::Bool(true)))
     }
 
     pub fn has_handlers(&self, event: &str) -> bool {
-        self.registry().handlers.contains(event)
+        self.registry.read().unwrap_or_else(|error| error.into_inner()).handlers.contains(event)
     }
 
     /// Servers extensions registered; the session's built-in MCP connects them.
@@ -394,6 +410,15 @@ impl ExtensionRunner {
     pub async fn invalidate(&self, message: Option<&str>) {
         if self.stale.swap(true, Ordering::SeqCst) {
             return;
+        }
+        {
+            let libraries = std::mem::take(&mut *lock(&self.libraries));
+            if !libraries.is_empty() {
+                self.sync_tools();
+            }
+            for plugin in libraries {
+                plugin.shutdown().await;
+            }
         }
         let message = message.map(Value::from).unwrap_or(Value::Null);
         let _ = self.call_json("invalidate", vec![message]).await;
@@ -452,6 +477,9 @@ impl ExtensionRunner {
 
     /// Stop the JavaScript runtime and restore the APIs it replaced. Pending calls fail.
     pub fn shutdown(&self) {
+        for plugin in lock(&self.libraries).drain(..) {
+            plugin.stop();
+        }
         self.sdk.shutdown();
         super::ops_sdk_resources::shutdown(self);
         self.restore_apis();

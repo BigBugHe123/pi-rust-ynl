@@ -7,7 +7,11 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::packages::manifest::{NATIVE_MANIFEST_ENTRY, NativeCommand, native_commands};
+use crate::packages::manifest::{
+    NATIVE_MANIFEST_ENTRY, NativeCommand, is_native_library, native_commands, read_pi_manifest,
+};
+use crate::resources::filters::is_pattern;
+use crate::resources::paths::normalize;
 use crate::resources::{ExtensionEntry, SourceInfo};
 
 /// One extension file to import.
@@ -31,6 +35,25 @@ impl LoadEntry {
         let native =
             json!({"command": command.program.display().to_string(), "args": command.args, "env": command.env});
         Self { path: command.extension_path, resolved_path: command.program, source_info, native: Some(native) }
+    }
+
+    pub(crate) fn is_library(&self) -> bool {
+        self.native.is_none() && is_native_library(&self.resolved_path)
+    }
+
+    /// A library must be selected on the CLI or named explicitly in a package manifest.
+    pub(super) fn is_explicit_library(&self) -> bool {
+        let Some(source) = &self.source_info else { return true };
+        if source.source == "cli" {
+            return true;
+        }
+        let path = normalize(&self.resolved_path);
+        let base = source.base_dir.as_deref().map(Path::new).map(normalize);
+        path.ancestors().skip(1).take_while(|dir| base.as_ref().is_none_or(|base| dir.starts_with(base))).any(|dir| {
+            read_pi_manifest(&dir.join("package.json")).and_then(|manifest| manifest.extensions).is_some_and(
+                |entries| entries.iter().any(|entry| !is_pattern(entry) && normalize(&dir.join(entry)) == path),
+            )
+        })
     }
 
     pub(crate) fn to_json(&self) -> Value {
@@ -83,7 +106,7 @@ fn native_commands_of(file: &Path) -> Option<Vec<NativeCommand>> {
     let known = file
         .extension()
         .is_some_and(|extension| ["ts", "js", "mjs", "cjs", "mts", "cts"].contains(&&*extension.to_string_lossy()));
-    if known || !file.is_file() || !is_executable(file) {
+    if known || is_native_library(file) || !file.is_file() || !is_executable(file) {
         return None;
     }
     let name = file.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
@@ -202,17 +225,59 @@ mod tests {
         assert_eq!(entries[0].to_json()["native"], Value::Null);
     }
 
-    #[cfg(unix)]
+    #[test]
+    fn shared_libraries_are_not_classified_as_native_executables() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["todo.so", "libtodo.dylib", "todo.DLL"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "").unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let entries = load_entries(&[extension_entry(path.clone())]);
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].resolved_path, path);
+            assert!(entries[0].is_library());
+            assert!(entries[0].native.is_none());
+        }
+    }
+
+    #[test]
+    fn manifest_must_name_a_library_to_enable_in_process_loading() {
+        let dir = tempfile::tempdir().unwrap();
+        let package = dir.path().join("extensions/todo");
+        let bin = package.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let library = bin.join("todo.dll");
+        std::fs::write(&library, "").unwrap();
+        let manifest = package.join("package.json");
+        let mut entry = LoadEntry::file(&library);
+        let mut source = extension_entry(library).source_info;
+        source.base_dir = Some(dir.path().display().to_string());
+        entry.source_info = Some(source);
+        assert!(!entry.is_explicit_library());
+        std::fs::write(&manifest, r#"{"pi":{"extensions":["bin/*"]}}"#).unwrap();
+        assert!(!entry.is_explicit_library());
+        std::fs::write(&manifest, r#"{"pi":{"extensions":["./bin/todo.dll"]}}"#).unwrap();
+        assert!(entry.is_explicit_library());
+    }
+
     #[test]
     fn executable_files_load_as_native_extensions() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let binary = dir.path().join("hello-ext");
+        let binary = dir.path().join(format!("hello-ext{}", std::env::consts::EXE_SUFFIX));
         std::fs::write(&binary, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
         let script = dir.path().join("plain.js");
         std::fs::write(&script, "").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for path in [&binary, &script] {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
         let entries = load_entries(&[extension_entry(binary.clone()), extension_entry(script.clone())]);
         assert_eq!(entries[0].path, "native:hello-ext");
         assert_eq!(entries[0].native.as_ref().unwrap()["command"], binary.display().to_string());

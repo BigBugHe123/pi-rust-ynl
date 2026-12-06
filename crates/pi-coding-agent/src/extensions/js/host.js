@@ -3,8 +3,10 @@
 import { createEventBus, createExtension, createExtensionAPI, createRuntime } from "./api.js";
 import * as bridge from "./bridge.js";
 import { call, callAsync, errorMessage, optional, registerCallback, releaseCallback, signalFor } from "./bridge.js";
-import { nativeFactory } from "./native.js";
+import { createNativeState, nativeFactory } from "./native.js";
+import { hostMethods, toJson } from "./native_host.js";
 import { nativeCallbacks, setHostRuntime } from "./native_provider.js";
+import { createRegistrar } from "./native_register.js";
 import { Runner } from "./runner.js";
 import { apiProviders } from "./ai.js";
 import { groupScope, parentOps } from "./sdk_extensions.js";
@@ -115,6 +117,7 @@ export function createHost(config) {
 	setHostRuntime(runtime);
 	const runner = new Runner(runtime, sessionStream);
 	const eventBus = createEventBus();
+	const libraryMethods = new Map();
 	let loading;
 	routeStderr(() => (loading ? [...runner.extensions, loading] : runner.extensions));
 
@@ -160,6 +163,51 @@ export function createHost(config) {
 
 	const host = {
 		runner,
+		/** Bind the SDK's event, rendering and host API to an in-process transport. */
+		loadLibrary(entry, init) {
+			const extension = createExtension(entry.path, entry.resolvedPath, entry.sourceInfo);
+			const load = createExtensionAPI(extension, runtime, config.cwd, eventBus);
+			const state = createNativeState(load.api, { extensionPath: entry.path });
+			state.peer = {
+				request: (method, params) => callAsync("library.request", entry.path, method, toJson(params)),
+				notify: (method, params) => {
+					void callAsync("library.notify", entry.path, method, toJson(params)).catch(() => {});
+				},
+			};
+			const registrar = createRegistrar(state);
+			try {
+				// Initial tools use their registered C ABI function tables.
+				registrar.apply({ ...init, tools: [] });
+				load.api.on("session_start", (event, ctx) => {
+					state.capture(ctx);
+					return state.events.has("session_start") ? registrar.forward("session_start", event, ctx) : undefined;
+				});
+				load.api.on("session_shutdown", async (event, ctx) => {
+					try {
+						if (state.events.has("session_shutdown")) return await registrar.forward("session_shutdown", event, ctx);
+					} finally {
+						state.stopPoll();
+						state.stopping = true;
+					}
+				});
+				load.commit();
+			} catch (error) {
+				load.discard();
+				throw error;
+			}
+			state.loaded = true;
+			libraryMethods.set(entry.path, { state, methods: { ...hostMethods(state), ...registrar.methods } });
+			runner.extensions.push(extension);
+			dirty = true;
+			host.flush();
+		},
+		async libraryHostCall(path, method, params) {
+			const bridge = libraryMethods.get(path);
+			const handler = bridge?.methods[method];
+			if (!handler) throw new Error(`unsupported native host method ${method}`);
+			if (!bridge.state.ctx) bridge.state.capture(runner.createContext());
+			return toJson(await handler(params));
+		},
 		/** Load extension files in order; failures are collected, not thrown. */
 		async load(entries) {
 			// Upstream installs the app keybindings at startup; component key hints read them.

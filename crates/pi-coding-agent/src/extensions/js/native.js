@@ -54,7 +54,7 @@ export function nativeFactory(spec) {
 	return (pi) => loadNative(pi, spec);
 }
 
-function createState(pi, spec) {
+export function createNativeState(pi, spec) {
 	const state = {
 		pi,
 		spec,
@@ -182,7 +182,7 @@ async function stop(state) {
 }
 
 async function loadNative(pi, spec) {
-	const state = createState(pi, spec);
+	const state = createNativeState(pi, spec);
 	const child = spawn(spec.command, spec.args ?? [], {
 		env: { ...process.env, ...(spec.env ?? {}) },
 		stdio: ["pipe", "pipe", "pipe"],
