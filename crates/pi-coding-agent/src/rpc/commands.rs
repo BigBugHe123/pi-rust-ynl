@@ -140,7 +140,7 @@ impl RpcServer {
                 };
                 // As upstream, RPC model changes stay in the session; clients switch models per session.
                 session.set_model(model.clone(), false).await?;
-                ok(id, "set_model", Some(to_json(model)))
+                ok(id, "set_model", Some(to_json(session.model().unwrap_or(model))))
             }
             RpcCommand::CycleModel => {
                 let data = session.cycle_model(false, false).map_or(Value::Null, |result| {

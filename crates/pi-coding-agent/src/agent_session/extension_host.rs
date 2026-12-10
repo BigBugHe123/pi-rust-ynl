@@ -670,6 +670,8 @@ impl AgentSession {
                 self.bind_extensions(bindings).await;
             }
         }
+        self.model_runtime().rebuild_registry();
+        self.refresh_model_from_registry();
         Ok(())
     }
 }
