@@ -2,7 +2,7 @@
 
 ## Install script
 
-Linux and macOS:
+Linux, Android (Termux), and macOS:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/yannelli/pi-rust/main/install.sh | sh
@@ -67,14 +67,16 @@ Each [release](https://github.com/yannelli/pi-rust/releases) has one archive for
 | Linux x86_64 | `x86_64-unknown-linux-musl` |
 | Linux arm64 | `aarch64-unknown-linux-musl` |
 | Linux armv7 (32-bit) | `armv7-unknown-linux-musleabihf` |
+| Android arm64 (Termux) | `aarch64-linux-android` |
+| Android x86_64 (Termux) | `x86_64-linux-android` |
 | macOS Apple silicon | `aarch64-apple-darwin` |
 | macOS Intel | `x86_64-apple-darwin` |
 | Windows x86_64 | `x86_64-pc-windows-msvc` |
 | Windows arm64 | `aarch64-pc-windows-msvc` |
 
-### Linux and macOS
+### Linux, Android, and macOS
 
-The Linux binaries are static, so they run on all distributions, including Termux.
+In Termux, use the Android archive for your architecture. The Android binaries target Android 7.0 (API 24) or later. The Linux archives contain static musl binaries.
 
 ```sh
 # Pick your target from the table.
@@ -149,9 +151,21 @@ On Windows, use the `.zip` file name.
 - `brew upgrade yannelli/tap/pi` updates a Homebrew installation.
 - `pi update --models` updates the model catalogs.
 
+### Custom update command
+
+If a wrapper or another package manager provides pi, set `PI_SELF_UPDATE_COMMAND` so `pi update` runs its update command:
+
+```sh
+export PI_SELF_UPDATE_COMMAND="cargo install --locked --git https://github.com/yannelli/pi-rust --tag v{version} {packageName}"
+```
+
+`pi update` runs it only when the latest GitHub release is newer, replacing `{packageName}`, `{version}`, and `{installSpec}` (`{packageName}@{version}`) with that release. `{packageName}` is `pi-coding-agent`, the Cargo package of pi-rust. The value is split on spaces. For arguments with spaces, use the `selfUpdateCommand` setting in `~/.pi/agent/settings.json` instead, an argv array such as `["nix", "profile", "upgrade", "pi"]`. A project's `.pi/settings.json` cannot set it.
+
+The command replaces the release update for every installation, also for cargo and Homebrew. After it exits, `pi update` prints `Updated pi from X to Y` when `pi --version` reports the new version. Otherwise it prints a warning with the version that `pi --version` reports.
+
 ## Build from source
 
-You need Rust 1.85 or newer.
+You need Rust 1.88 or newer.
 
 ```sh
 cargo install --path crates/pi-coding-agent

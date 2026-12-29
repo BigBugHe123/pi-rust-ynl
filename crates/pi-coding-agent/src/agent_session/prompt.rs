@@ -8,7 +8,7 @@ use pi_ai::{ContentBlock, Message, UserContent, UserMessage};
 use serde_json::{Value, json};
 
 use super::builtins::NotifyLevel;
-use super::builtins::mcp::set_servers_section;
+use super::builtins::mcp::{set_prompt_section, set_servers_section};
 use super::{AgentSession, lock};
 use crate::app::{format_no_api_key_found_message, oauth_failed_message};
 use crate::compaction::{find_message_entry_id, find_tool_result_entry_ids};
@@ -16,6 +16,10 @@ use crate::images::{ProcessImageOptions, decode_base64_lenient, process_image};
 use crate::messages::{CustomMessage, CustomRole};
 use crate::resources::expand_user_input;
 use crate::session::EntryData;
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub(crate) struct AcpSteeringError(String);
 
 /// How a prompt sent while streaming is queued.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,6 +125,34 @@ impl RunTrigger {
     }
 }
 
+pub(crate) enum RunStart {
+    Ended,
+    Cancelled,
+    /// The caller can retry the unused trigger against the active run.
+    Busy,
+}
+
+pub(crate) struct PreflightGuard<'a>(&'a AgentSession);
+
+impl<'a> PreflightGuard<'a> {
+    fn begin(session: &'a AgentSession) -> anyhow::Result<Self> {
+        let mut state = lock(&session.state);
+        if state.manual_compaction.is_some() || state.branch_summary.is_some() {
+            anyhow::bail!(
+                "Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry."
+            );
+        }
+        state.prompt_preflights += 1;
+        Ok(Self(session))
+    }
+}
+
+impl Drop for PreflightGuard<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.state).prompt_preflights -= 1;
+    }
+}
+
 fn user_message(text: &str, images: Vec<ContentBlock>) -> Message {
     let mut blocks = vec![ContentBlock::text(text)];
     blocks.extend(images);
@@ -147,16 +179,12 @@ impl AgentSession {
             }
             return Ok(PromptDisposition::Handled);
         }
-        if lock(&self.state).manual_compaction.is_some() {
-            anyhow::bail!(
-                "Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry."
-            );
-        }
         let preflight = |disposition| {
             if let Some(callback) = &options.preflight_result {
                 callback(disposition);
             }
         };
+        // Upstream's `/mcp` is an extension command, so it skips the guard (`/mcp login` can take minutes).
         if options.expand_prompt_templates
             && let Some(args) = mcp_command_args(text)
             && self.mcp_manager().is_some()
@@ -165,6 +193,7 @@ impl AgentSession {
             self.run_mcp_command(args).await;
             return Ok(PromptDisposition::Handled);
         }
+        let mut preflight_guard = Some(PreflightGuard::begin(self)?);
         // The commands above run at once, as an aborted run may be waiting for one of them.
         self.wait_for_aborted_run().await;
         let from_extension = source == "extension";
@@ -184,62 +213,80 @@ impl AgentSession {
         } else {
             text.to_string()
         };
-        while self.is_streaming() {
-            let Some(behavior) = options.streaming_behavior else {
-                anyhow::bail!(
-                    "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message."
-                );
-            };
-            if self.queue_message_if_running(&expanded, &input_images, behavior, from_extension) {
-                preflight(PromptDisposition::Queued);
-                return Ok(PromptDisposition::Queued);
+        let trigger = RunTrigger::User { prompt: expanded.clone(), images: input_images.clone(), from_extension };
+        let mut authorized = false;
+        loop {
+            while self.is_streaming() {
+                let Some(behavior) = options.streaming_behavior else {
+                    anyhow::bail!(
+                        "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message."
+                    );
+                };
+                if self.steer_acp(&expanded, &input_images, behavior, from_extension).await? {
+                    preflight(PromptDisposition::Handled);
+                    return Ok(PromptDisposition::Handled);
+                }
+                if self.queue_message_if_running(&expanded, &input_images, behavior, from_extension) {
+                    preflight(PromptDisposition::Queued);
+                    return Ok(PromptDisposition::Queued);
+                }
+                self.wait_for_aborted_run().await;
+                self.wait_while_settling().await;
             }
-            // The run is aborting or just ended: start after it, as a prompt sent then would.
-            self.wait_for_aborted_run().await;
-            self.wait_while_settling().await;
+            if self.cost_limit_reached() {
+                preflight(PromptDisposition::Handled);
+                return Ok(PromptDisposition::Handled);
+            }
+            if !authorized {
+                self.ensure_auth().await?;
+                authorized = true;
+            }
+            let started = || preflight(PromptDisposition::Started);
+            match self.start_run(&trigger, options.abort_epoch, &mut preflight_guard, started).await? {
+                RunStart::Ended => return Ok(PromptDisposition::Started),
+                RunStart::Cancelled => {
+                    preflight(PromptDisposition::Handled);
+                    return Ok(PromptDisposition::Handled);
+                }
+                // Retry with the active run's queue policy.
+                RunStart::Busy => {}
+            }
         }
-        if self.cost_limit_reached() {
-            preflight(PromptDisposition::Handled);
-            return Ok(PromptDisposition::Handled);
-        }
-        self.ensure_auth().await?;
-        let trigger = RunTrigger::User { prompt: expanded, images: input_images, from_extension };
-        if !self.start_run(trigger, options.abort_epoch, || preflight(PromptDisposition::Started)).await? {
-            preflight(PromptDisposition::Handled);
-            return Ok(PromptDisposition::Handled);
-        }
-        Ok(PromptDisposition::Started)
     }
 
     /// Start a run from `trigger`. The session counts as busy from here on, so messages sent
     /// while `before_agent_start` handlers run join this run, and an abort requested meanwhile
     /// aborts the run as soon as it exists (upstream `_startRun`). `on_started` runs once the
-    /// run's messages are prepared. Returns `false` without a run when an abort happened since
-    /// `abort_epoch`.
+    /// run's messages are ready. Keep `preflight` until the run blocks tree navigation.
     pub(crate) async fn start_run(
         &self,
-        trigger: RunTrigger,
+        trigger: &RunTrigger,
         abort_epoch: Option<u64>,
+        preflight: &mut Option<PreflightGuard<'_>>,
         on_started: impl FnOnce(),
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<RunStart> {
         {
             let mut state = lock(&self.state);
             if abort_epoch.is_some_and(|epoch| epoch != state.abort_epoch) {
-                return Ok(false);
+                return Ok(RunStart::Cancelled);
+            }
+            if state.run_active {
+                return Ok(RunStart::Busy);
             }
             state.abort_requested = false;
             state.run_active = true;
             state.runs_started += 1;
         }
+        drop(preflight.take());
         self.file_checkpoints.begin_prompt(&self.session_id());
         self.notify_idle();
-        let messages = self.prepare_run(&trigger).await;
+        let messages = self.prepare_run(trigger).await;
         // Messages held while the run was starting go before its starting messages, as they would
         // have while idle. No run exists yet, so they cannot split a tool call from its result.
         self.flush_pending_bash_messages();
         self.flush_pending_custom_messages();
         on_started();
-        self.run_agent_prompt(messages).await.map(|()| true)
+        self.run_agent_prompt(messages).await.map(|()| RunStart::Ended)
     }
 
     /// The starting messages of a run: compact first when needed, emit `before_agent_start`,
@@ -265,7 +312,7 @@ impl AgentSession {
         }
         let prompt_options = self.turn_prompt_options().await;
         // Before image normalization, so a model chosen by a handler sets the resize profile.
-        let (prompt_options, extra) = self.run_before_agent_start(trigger, prompt_options).await;
+        let (prompt_options, loadout, extra) = self.run_before_agent_start(trigger, prompt_options).await;
         let mut messages = match trigger {
             RunTrigger::User { prompt, images, from_extension } => {
                 let (images, hints) = self.normalize_prompt_images(images);
@@ -278,10 +325,15 @@ impl AgentSession {
             }
             RunTrigger::Custom(message) => vec![message.clone().into_message()],
         };
-        self.refresh_loadout_hooks(&prompt_options.selected_tools).await;
+        self.refresh_loadout_hooks(&loadout).await;
         messages.append(&mut lock(&self.state).pending_next_turn);
         messages.extend(extra);
-        let update = self.prepare_prompt_and_tool_loadout(&prompt_options, &self.messages());
+        let systems: Vec<_> = self.with_state(|state| {
+            state.messages.iter().filter(|message| matches!(message, Message::System(_))).cloned().collect()
+        });
+        let applied =
+            crate::system_prompt::BuildSystemPromptOptions { selected_tools: loadout, ..prompt_options.clone() };
+        let update = self.prepare_prompt_and_tool_loadout(&applied, &systems);
         lock(&self.state).run_prompt = Some(prompt_options);
         if let Some(update) = update {
             messages.insert(0, Message::System(update));
@@ -290,11 +342,15 @@ impl AgentSession {
     }
 
     /// The prompt options of the next run before `before_agent_start`: MCP servers with `direct` tools are
-    /// ready, `tool_search` is active for deferred context, and the options carry the `mcp_servers` section.
+    /// ready, `tool_search` is active for deferred context, and the options carry the `codemode` and
+    /// `mcp_servers` sections. The `codemode` section is taken before waiting for servers, and the
+    /// `mcp_servers` section lists only the servers it does not list as namespaces.
     pub(crate) async fn turn_prompt_options(&self) -> crate::system_prompt::BuildSystemPromptOptions {
-        let servers_section = self.prepare_mcp_for_prompt().await;
+        let (codemode_section, listed) = self.codemode_prompt_section();
+        let servers_section = self.prepare_mcp_for_prompt(&listed).await;
         self.ensure_context_discovery();
         let mut prompt_options = self.effective_prompt_options();
+        set_prompt_section(&mut prompt_options, pi_codemode::CODEMODE_TOOL_NAME, codemode_section);
         set_servers_section(&mut prompt_options, servers_section);
         prompt_options
     }
@@ -435,20 +491,77 @@ impl AgentSession {
         let Some(expanded) = self.expand_input_with_extensions(&text).await else {
             return Ok(PromptDisposition::Handled);
         };
+        if self.steer_acp(&expanded, &images, behavior, source == "extension").await? {
+            return Ok(PromptDisposition::Handled);
+        }
         self.queue_message(&expanded, images, behavior, source == "extension");
         Ok(PromptDisposition::Queued)
     }
 
+    /// A queued user message with its images resized as an idle prompt's, and the hints appended to its
+    /// text (upstream `_normalizeQueuedMessageImages`), with that text when there are hints. Upstream
+    /// resizes when the message is delivered, as its resize waits; here it does not, so the message is
+    /// resized when it is queued.
+    fn queued_user_message(&self, text: &str, images: &[ContentBlock]) -> (Message, Option<String>) {
+        if images.is_empty() {
+            return (user_message(text, Vec::new()), None);
+        }
+        let (images, hints) = self.normalize_prompt_images(images);
+        if hints.is_empty() {
+            return (user_message(text, images), None);
+        }
+        let hinted = format!("{text}\n\n{}", hints.join("\n"));
+        (user_message(&hinted, images), Some(hinted))
+    }
+
+    async fn steer_acp(
+        &self,
+        text: &str,
+        images: &[ContentBlock],
+        behavior: StreamingBehavior,
+        extension: bool,
+    ) -> anyhow::Result<bool> {
+        if behavior != StreamingBehavior::Steer || !self.is_streaming() {
+            return Ok(false);
+        }
+        let Some(provider) = self
+            .with_state(|state| (state.model.api == pi_ai::providers::acp::API).then(|| state.model.provider.clone()))
+        else {
+            return Ok(false);
+        };
+        let (message, _) = self.queued_user_message(text, images);
+        pi_ai::providers::acp::steer_with(&provider, &self.session_id(), &message, || async {
+            let start = pi_agent::AgentEvent::MessageStart { message: message.clone() };
+            self.emit_agent_event(start.clone()).await;
+            self.emit(&super::AgentSessionEvent::Agent(&start));
+            let (entry_id, replacement) = self.extension_message_end(&message).await;
+            let delivered = replacement.unwrap_or_else(|| message.clone());
+            if extension {
+                self.note_extension_prompt(&delivered);
+            }
+            self.session_manager().append_message_as(entry_id, &delivered).map_err(|error| error.to_string())?;
+            self.agent.update_state(|state| state.messages.push(delivered.clone()));
+            lock(&self.state).projection_sync = None;
+            self.emit(&super::AgentSessionEvent::Agent(&pi_agent::AgentEvent::MessageEnd { message: delivered }));
+            Ok(())
+        })
+        .await
+        .map_err(|error| AcpSteeringError(error).into())
+    }
+
     fn queue_message(&self, text: &str, images: Vec<ContentBlock>, behavior: StreamingBehavior, from_extension: bool) {
+        let (message, hinted) = self.queued_user_message(text, &images);
         {
             let mut state = lock(&self.state);
+            if let Some(hinted) = hinted {
+                state.queued_image_hints.push((hinted, text.to_string()));
+            }
             match behavior {
                 StreamingBehavior::Steer => state.steering.push(text.to_string()),
                 StreamingBehavior::FollowUp => state.follow_up.push(text.to_string()),
             }
         }
         self.emit_queue_update();
-        let message = user_message(text, images);
         if from_extension {
             self.note_extension_prompt(&message);
         }
@@ -467,11 +580,14 @@ impl AgentSession {
         behavior: StreamingBehavior,
         from_extension: bool,
     ) -> bool {
-        let message = user_message(text, images.to_vec());
+        let (message, hinted) = self.queued_user_message(text, images);
         {
             let mut state = lock(&self.state);
             if !state.run_active || state.abort_requested {
                 return false;
+            }
+            if let Some(hinted) = hinted {
+                state.queued_image_hints.push((hinted, text.to_string()));
             }
             match behavior {
                 StreamingBehavior::Steer => {
@@ -496,6 +612,7 @@ impl AgentSession {
     pub fn clear_queue(&self) -> (Vec<String>, Vec<String>) {
         let cleared = {
             let mut state = lock(&self.state);
+            state.queued_image_hints.clear();
             (std::mem::take(&mut state.steering), std::mem::take(&mut state.follow_up))
         };
         self.agent.remove_queued(|message| matches!(message, Message::User(_)));
@@ -550,7 +667,11 @@ impl AgentSession {
                 self.wait_while_compacting().await;
                 return Box::pin(self.send_custom_message(custom, true)).await;
             }
-            return self.start_run(RunTrigger::Custom(custom), None, || {}).await.map(|_| ());
+            let trigger = RunTrigger::Custom(custom.clone());
+            if let RunStart::Busy = self.start_run(&trigger, None, &mut None, || {}).await? {
+                return Box::pin(self.send_custom_message(custom, true)).await;
+            }
+            return Ok(());
         }
         self.append_custom_message(message);
         Ok(())

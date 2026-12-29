@@ -1420,6 +1420,7 @@ unsafe extern "C" {
 }
 unsafe extern "C" {
     pub fn JS_GetTypedArrayType(obj: JSValue) -> ::core::ffi::c_int;
+    pub fn JS_GetArrayBufferViewFlags(obj: JSValue) -> ::core::ffi::c_int;
 }
 unsafe extern "C" {
     pub fn JS_NewUint8ArrayCopy(ctx: *mut JSContext, buf: *const u8, len: size_t) -> JSValue;
@@ -1697,6 +1698,16 @@ unsafe extern "C" {
     ) -> *mut u8;
 }
 unsafe extern "C" {
+    pub fn JS_WriteObjectWithSource(
+        ctx: *mut JSContext,
+        psize: *mut size_t,
+        obj: JSValue,
+        flags: ::core::ffi::c_int,
+        source: *const ::core::ffi::c_char,
+        source_len: size_t,
+    ) -> *mut u8;
+}
+unsafe extern "C" {
     pub fn JS_ReadObject(
         ctx: *mut JSContext,
         buf: *const u8,
@@ -1711,6 +1722,16 @@ unsafe extern "C" {
         buf_len: size_t,
         flags: ::core::ffi::c_int,
         psab_tab: *mut JSSABTab,
+    ) -> JSValue;
+}
+unsafe extern "C" {
+    pub fn JS_ReadObjectWithSource(
+        ctx: *mut JSContext,
+        buf: *const u8,
+        buf_len: size_t,
+        flags: ::core::ffi::c_int,
+        source: *const ::core::ffi::c_char,
+        source_len: size_t,
     ) -> JSValue;
 }
 unsafe extern "C" {
@@ -1731,6 +1752,21 @@ unsafe extern "C" {
         basename: *const ::core::ffi::c_char,
         filename: *const ::core::ffi::c_char,
     ) -> JSValue;
+}
+unsafe extern "C" {
+    pub fn JS_RequireModule(
+        ctx: *mut JSContext,
+        basename: *const ::core::ffi::c_char,
+        filename: *const ::core::ffi::c_char,
+    ) -> JSValue;
+}
+unsafe extern "C" {
+    pub fn JS_NewCommonJSModule(
+        ctx: *mut JSContext,
+        name_str: *const ::core::ffi::c_char,
+        evaluate: JSValue,
+        export_names: JSValue,
+    ) -> *mut JSModuleDef;
 }
 pub const JSCFunctionEnum_JS_CFUNC_generic: JSCFunctionEnum = 0;
 pub const JSCFunctionEnum_JS_CFUNC_generic_magic: JSCFunctionEnum = 1;

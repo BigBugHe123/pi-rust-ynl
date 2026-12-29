@@ -9,11 +9,33 @@ Extensions run on pi-js, an embedded QuickJS runtime with Node 22 built-in modul
 | Native code for a module | `crates/pi-js/src/node/`. Usually `<module>.rs`. Large modules add files such as `net_server.rs` or `tls_wrap.rs`. `crypto/` is a directory, and `worker_threads` is in `worker.rs`. |
 | JavaScript for a module | `crates/pi-js/src/js/<module>.js` |
 | Modules `require` can load | `NODE_BUILTINS` in `crates/pi-js/src/resolve/mod.rs` |
-| Supported module list | `crates/pi-js/src/node/builtins.rs` |
+| Supported module list | `crates/pi-js/build/sources.rs` |
 | APIs that throw `ERR_PI_UNSUPPORTED` | `UNSUPPORTED_APIS` in `crates/pi-js/src/unsupported.rs` |
 | APIs that work but are different from Node | `DIFFERENCES` in the same file |
 | Tests | `crates/pi-js/tests/node_*.rs` |
-| The QuickJS engine, with a one-line fix (see `[patch.crates-io]` in `Cargo.toml`) | `vendor/rquickjs-sys` |
+| The QuickJS engine, patched for top-level await, bytecode modules, `require` of ES modules, and Android bindgen (see `[patch.crates-io]` in `Cargo.toml`) | `vendor/rquickjs-sys` |
+| Compiling modules ahead of an import | `crates/pi-js/src/modules/prefetch.rs`, `compile.rs` |
+
+## Built-in modules
+
+`crates/pi-js/build/main.rs` wraps each built-in in `build/sources.rs`, instruments its awaits, and compiles it with the host QuickJS. The binary embeds the bytecode and the wrapped source. On first `require`, `src/node/builtins.rs` loads that bytecode. Function source ranges refer to the embedded text for `Function.prototype.toString`.
+
+## Compiling ahead of an import
+
+Before pi loads extensions, up to four worker threads follow the static imports and top-level `require` calls of the extension files. They transpile each file, and compile ES modules to bytecode in QuickJS engines of their own. The JavaScript thread still reads and resolves each file. It loads the bytecode only when the file has the text the worker compiled, and compiles the source otherwise.
+
+- Bytecode for extension files stays in the process that made it. pi does not write it to disk, because QuickJS cannot check bytecode it loads.
+- For files of at least 4 KiB, pi caches the transpiled JavaScript, source map, and import and export lists in a binary file with a checksum. The key covers the source text, file type, transform options, and cache version. Registered sources and code supplied by load hooks stay in memory.
+- The cache lives in `<agentDir>/cache/pi-js`. If the directory fails the same privacy check as the Node bootstrap, pi uses memory only. Up to four writes run in the background. The first write per runtime also removes entries older than seven days.
+- Files with import attributes compile from source. Bytecode does not keep the attributes.
+- The workers stop after 8,192 files or 64 MiB of source, and when the extensions are loaded. A single-core machine starts no workers.
+- If a change makes a module behave differently, compare it with the prefetch off: run `taskset -c 0 pi` on Linux.
+
+## Synchronous module hooks
+
+`node:module.registerHooks` runs resolve and load hooks in the importing QuickJS context, newest first. They wrap the worker hooks from `module.register` for ES imports. CommonJS `require` and `createRequire` use the synchronous hooks. When the last synchronous hook deregisters, imports already in preparation finish linking and subsequent imports use the native loader unless a worker is registered. Loaded modules keep their identity. The synchronous default loader accepts local JSON imports without attributes, like pi's native loader.
+
+Package exports use the default import or require conditions even if a hook changes `context.conditions`. CommonJS calls resolve hooks again for cached files. QuickJS queues dynamic imports, so await the import before deregistering its hooks. With both APIs active, nested `require` in worker-supplied CommonJS imported as ES modules can skip synchronous hooks. Hook-supplied TypeScript needs a TypeScript filename extension to select the transpiler.
 
 ## Node backend
 
@@ -28,8 +50,9 @@ The Node backend runs extensions on a real `node` process in place of QuickJS. U
 | Settings | `"extensionRuntime": "quickjs"`, `"node"`, or `"auto"` in project or global `settings.json` |
 
 - The order is CLI, then environment, then project settings, then global settings. The default is `quickjs`.
-- `auto` uses Node when a loaded package requests `pi.runtime: "node"` or pi finds a `.node` addon. For each extension, pi searches its directory and follows installed `dependencies` and `optionalDependencies` through the nearest `node_modules` directories. This includes packages npm places higher in the installation tree. The search covers four directory levels per package and up to 20,000 directory entries and dependency lookups per extension. Otherwise `auto` uses QuickJS.
-- pi finds `node` in `PI_NODE_PATH`, then on `PATH`. The minimum version is Node 22.
+- `auto` uses Node when a loaded package requests `pi.runtime: "node"`, a JavaScript package declaring `pi.extensions` requires a higher Node major than QuickJS in `engines.node`, or pi finds a `.node` addon. For each extension, pi searches its directory and follows installed `dependencies` and `optionalDependencies` through the nearest `node_modules` directories. This includes packages npm places higher in the installation tree. The search covers four directory levels per package and up to 20,000 directory entries and dependency lookups per extension. Otherwise `auto` uses QuickJS.
+- pi looks for the nearest manifest up to eight levels above the entry. It includes `.pi/package.json` but does not search above `.pi` or across `node_modules`. Beyond three levels the package must match the entry's source directory or declare the entry in `pi.extensions`. A package declaring `>=22.19.0` alone stays on QuickJS in `auto`. The default and explicit QuickJS settings skip this check. Child hosts created through the extension SDK still use QuickJS.
+- pi uses `PI_NODE_PATH` if set, otherwise the first `node` on `PATH`. The minimum version is Node 22. When Node is requested and misses a higher-major requirement, pi reports it once for the final extension set. For a package requiring Node 24.15 or later, use `PI_NODE_PATH=/opt/node24/bin/node pi --extension-runtime auto`.
 - If Node is missing, too old, or does not start, pi shows one warning and uses QuickJS.
 - The code that selects the backend is in `crates/pi-coding-agent/src/extensions/backend.rs`.
 

@@ -5,6 +5,8 @@ use crate::common;
 
 use common::*;
 use pi_ai::{ContentBlock, Message, ThinkingLevel, ToolResultMessage};
+use pi_coding_agent::compaction::{estimate_session_context_tokens, estimate_tokens};
+use pi_coding_agent::messages::convert_to_llm;
 use pi_coding_agent::session::{Leaf, NewSessionOptions, SessionManager, build_context_entries, build_session_context};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -70,6 +72,66 @@ fn compaction_replaces_older_entries_with_its_summary() {
         message_entry("7", Some("6"), &user("e")),
     ]);
     assert_eq!(texts(&multiple.build_session_context().messages), ["Second summary", "c", "d", "e"]);
+}
+
+#[test]
+fn repeated_compaction_rebuilds_user_text_on_the_active_branch_after_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = SessionManager::create(dir.path(), Some(dir.path()));
+    let first = session.append_message(&user("old wording")).unwrap();
+    session.append_message(&user("other branch")).unwrap();
+    session.branch(&first).unwrap();
+    session.append_context_edit(&first, Some(json!([{"type":"text","text":"original request"}]))).unwrap();
+    let removed = session.append_message(&user("withdrawn request")).unwrap();
+    let kept = session.append_message(&assistant("earlier work")).unwrap();
+    session.append_compaction("first summary", &kept, 50_000).unwrap();
+    session.append_context_edit(&removed, None).unwrap();
+    session.append_message(&user("use the revised plan")).unwrap();
+    let tail = session.append_message(&user("live request")).unwrap();
+    session.append_compaction("second summary", &tail, 60_000).unwrap();
+
+    let resumed = SessionManager::open(session.session_file().unwrap()).unwrap();
+    let context = resumed.build_session_context();
+    let messages = convert_to_llm(&context.messages);
+    assert_eq!(messages.len(), 2);
+    let history = text(&messages[0]);
+    assert!(history.contains("second summary"));
+    assert_eq!(history.matches("original request").count(), 1);
+    assert!(history.contains("use the revised plan"));
+    for excluded in
+        ["old wording", "other branch", "withdrawn request", "first summary", "earlier work", "live request"]
+    {
+        assert!(!history.contains(excluded), "{history}");
+    }
+    assert_eq!(text(&messages[1]), "live request");
+    assert!(!resumed.to_jsonl().contains("retainedUserMessages"));
+    assert_eq!(
+        estimate_session_context_tokens(&resumed).tokens,
+        context.messages.iter().map(estimate_tokens).sum::<u64>()
+    );
+}
+
+#[test]
+fn oversized_requests_keep_both_ends_and_recent_corrections_within_budget() {
+    let mut session = memory();
+    for label in ["original", "middle", "recent"] {
+        session.append_message(&user(&format!("start {label} {} end {label}", "🦀".repeat(50_000)))).unwrap();
+    }
+    session.append_message(&user("Preserve the schema.")).unwrap();
+    session.append_message(&user("Continue.")).unwrap();
+    let kept = session.append_message(&assistant("working")).unwrap();
+    for (before, budget) in [(12_000, 1_200), (256_000, 20_000)] {
+        session.append_compaction("note", &kept, before).unwrap();
+        let context = session.build_session_context();
+        let history = text(&convert_to_llm(&context.messages)[0]);
+        for expected in ["start original", "end original", "start recent", "end recent", "omitted"] {
+            assert!(history.contains(expected), "missing {expected}");
+        }
+        assert!(!history.contains("start middle"));
+        assert!(history.contains("Preserve the schema.") && history.contains("Continue."));
+        let tokens = estimate_tokens(&context.messages[0]);
+        assert!(tokens > 1 && tokens <= budget + 1, "summary plus user history: {tokens}");
+    }
 }
 
 #[test]
@@ -200,6 +262,32 @@ fn tool_result(text: &str) -> Message {
         is_error: true,
         ..Default::default()
     })
+}
+
+#[test]
+fn edited_file_results_preserve_metadata_and_the_original_entry() {
+    let mut session = memory();
+    let mut file = ToolResultMessage {
+        tool_call_id: "call-1".into(),
+        tool_name: "read".into(),
+        content: vec![ContentBlock::text("x".repeat(64 * 1024))],
+        details: Some(json!({"path":"big.txt"})),
+        usage: Some(usage(1, 2, 0, 0)),
+        nested_calls: Some(Default::default()),
+        is_error: true,
+        timestamp: 123,
+        duration_ms: Some(8),
+    };
+    let id = session.append_message(&Message::ToolResult(file.clone())).unwrap();
+    let second = session.append_message(&Message::ToolResult(file.clone())).unwrap();
+    session.append_context_edit(&id, Some(json!("excerpt"))).unwrap();
+    session.append_context_edit(&second, None).unwrap();
+    assert_eq!(session.get_entry(&id).unwrap().message(), Some(&Message::ToolResult(file.clone())));
+    file.content = vec![ContentBlock::text("excerpt")];
+    let context = session.build_session_context();
+    assert_eq!(context.messages, [Message::ToolResult(file)]);
+    assert_eq!(context, session.build_session_projection().into_context());
+    assert_eq!(context, build_session_context(session.entries(), Leaf::Last));
 }
 
 #[test]

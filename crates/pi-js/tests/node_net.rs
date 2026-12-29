@@ -51,9 +51,11 @@ server.close();
 await once(server, "close");
 out.closed = [server.listening, server.address()];
 mark("refused");
-const refusedClient = net.connect(port, "127.0.0.1");
+// Not the port just closed: a parallel test can bind that one. Port 1 is outside every ephemeral range.
+const REFUSED_PORT = 1;
+const refusedClient = net.connect(REFUSED_PORT, "127.0.0.1");
 const refusedError = await once(refusedClient, "error");
-out.refused = [refusedError.code, refusedError.syscall, refusedError.address, refusedError.message === `connect ECONNREFUSED 127.0.0.1:${port}`];
+out.refused = [refusedError.code, refusedError.syscall, refusedError.address, refusedError.message === `connect ECONNREFUSED 127.0.0.1:${REFUSED_PORT}`];
 const dir = require("fs").mkdtempSync(require("path").join(require("os").tmpdir(), "pi-net-"));
 const path = process.platform === "win32" ? `\\\\.\\pipe\\pi-net-${process.pid}` : require("path").join(dir, "echo.sock");
 mark("pipe");
@@ -113,6 +115,37 @@ async fn net_matches_node() {
     let expected: serde_json::Value = serde_json::from_str(&NET_EXPECTED.replace("PORTNUM", "\"PORTNUM\"")).unwrap();
     assert_same_keys(&actual, &expected);
     assert!(capture.uncaught.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn close_releases_tcp_port_before_accept_task_runs() {
+    let (_dir, root) = tempdir();
+    // No task on this executor runs until block_on. Close must not depend on cancellation being polled.
+    let parked = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let mut config = pi_js::JsRuntimeOptions::new(&root);
+    config.tokio = Some(parked.handle().clone());
+    let runtime = pi_js::JsRuntime::new(config).unwrap();
+    let actual = run_cjs_within(
+        &runtime,
+        &root,
+        r#"
+const net = require("net");
+const mark = step => require("fs").appendFileSync(require("path").join(__dirname, "stage"), step + "\n");
+mark("listen");
+const first = net.createServer().listen(0, "127.0.0.1");
+const port = first.address().port;
+await new Promise(resolve => first.close(resolve));
+mark("rebind");
+return new Promise((resolve, reject) => {
+  const second = net.createServer().on("error", reject);
+  second.listen(port, "127.0.0.1", () => second.close(() => resolve("rebound")));
+});
+"#,
+        10,
+    )
+    .await;
+    parked.shutdown_background();
+    assert_eq!(actual, "rebound");
 }
 
 #[tokio::test]

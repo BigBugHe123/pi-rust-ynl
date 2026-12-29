@@ -52,7 +52,7 @@ const registrations = {
 		"native-ask", "native-panel", "native-llm", "native-crash", "native-theme", "native-write", "native-probe",
 		"native-ctx", "native-find", "native-usage", "native-input", "native-exec", "native-exec-cap", "native-settle", "native-llm-headers", "native-log",
 		"native-settings", "native-oauth", "native-auth", "native-login", "native-card", "native-order", "native-restyle", "native-render-count", "native-usage-slot",
-		"native-mcp", "native-mcp-wait", "native-expander",
+		"native-mcp", "native-mcp-wait", "native-expander", "native-message-ids",
 	].map((name) => ({ name })),
 	flags: [{ name: "native-flag", type: "string", default: "off" }],
 	events: [
@@ -70,6 +70,7 @@ async function executeTool(id, { toolCallId, name, params }) {
 	if (!params.wait) return text(`echo: ${params.text}`);
 	await new Promise((resolve) => cancels.set(id, resolve));
 	console.error("tool cancelled by host");
+	append("native-cancelled", { toolCallId }).catch(() => {});
 	throw Object.assign(new Error("cancelled by host"), { code: -32800 });
 }
 
@@ -77,7 +78,7 @@ const textOf = (content) => (Array.isArray(content) ? content.map((block) => blo
 
 const answer = (method, params) => request(method, params).then(
 	(result) => ({ result }),
-	(error) => ({ error: error.message, code: error.code }),
+	(error) => ({ error: error.message, code: error.code, data: error.data }),
 );
 
 async function initialize(params) {
@@ -205,6 +206,7 @@ async function runCommand({ name, args, ctx }) {
 		await request("ui.setHiddenThinkingLabel", { label: "Thought" });
 		await request("ui.setChatStyle", {
 			userPrefix: "› ",
+			userMessageStyle: "framed",
 			assistantPrefix: 7,
 			collapseThinking: true,
 			roundedEditor: "yes",
@@ -222,6 +224,15 @@ async function runCommand({ name, args, ctx }) {
 		await append("native-expander", { bad: bad.code });
 	} else if (name === "native-probe") {
 		await request("session.appendEntry", { customType: "native-probe", data: initProbe });
+	} else if (name === "native-message-ids") {
+		const method = "session.findCustomMessageIds";
+		const params = JSON.parse(args);
+		await append(name, {
+			advertised: (initProbe.features ?? []).includes(method),
+			found: await request(method, params),
+			empty: await request(method, { ...params, ids: [] }),
+			invalid: (await answer(method, { ...params, ids: [42] })).error !== undefined,
+		});
 	} else if (name === "native-settings") {
 		await settingsCommand();
 	} else if (name === "native-oauth") {
@@ -241,7 +252,9 @@ async function runCommand({ name, args, ctx }) {
 		const search = await answer("mcp.callTool", { server: "docs", tool: "search", args: { query: "n" } });
 		const fail = await answer("mcp.callTool", { server: "docs", tool: "fail" });
 		const unknown = await answer("mcp.callTool", { server: "nope", tool: "search" });
-		await append("native-mcp", { search, fail, unknown });
+		const structuredError = await answer("mcp.callTool", { server: "docs", tool: "search", args: { query: "structured-error" } });
+		const plainError = await answer("mcp.callTool", { server: "docs", tool: "search", args: { query: "plain-error" } });
+		await append("native-mcp", { search, fail, unknown, structuredError, plainError });
 	} else if (name === "native-mcp-wait") {
 		const timeout = await answer("mcp.callTool", { server: "docs", tool: "search", args: {}, timeout: 50 });
 		const id = nextId;
@@ -346,7 +359,7 @@ readline.createInterface({ input: process.stdin }).on("line", (line) => {
 	else {
 		const waiter = pending.get(message.id);
 		pending.delete(message.id);
-		if (message.error) waiter?.reject(Object.assign(new Error(message.error.message), { code: message.error.code }));
+		if (message.error) waiter?.reject(Object.assign(new Error(message.error.message), { code: message.error.code, data: message.error.data }));
 		else waiter?.resolve(message.result);
 	}
 }).on("close", exit);

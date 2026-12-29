@@ -10,6 +10,7 @@ use serde_json::json;
 
 use super::convert::{caught, from_host, restore, settled, to_host, to_json, when_settled};
 use super::scope::JsScope;
+use super::spin::{SPIN, spin_for};
 use super::state::{LoopState, Message, Shared, try_state};
 use crate::error::JsError;
 use crate::host::{HostFunction, HostValue};
@@ -84,9 +85,28 @@ impl JsHandle {
         Arc::ptr_eq(&self.shared, &other.shared)
     }
 
+    /// Version reported by the Node backend's startup probe, or `None` on QuickJS.
+    pub fn node_version(&self) -> Option<crate::node_backend::NodeVersion> {
+        self.node_client().map(|client| client.version)
+    }
+
     /// Whether the runtime is a `node` child process.
     pub fn is_node(&self) -> bool {
         self.node_client().is_some()
+    }
+
+    /// Transpile and compile the files `roots` import, directly or not, on background threads, so
+    /// importing `roots` next finds them compiled. Call [`Self::end_prefetch`] after the import.
+    /// Does nothing on Node, which loads the files itself.
+    pub fn prefetch_modules(&self, roots: impl IntoIterator<Item = std::path::PathBuf>) {
+        if let Backend::QuickJs(_) = self.backend {
+            crate::modules::prefetch::start(&self.shared, roots);
+        }
+    }
+
+    /// Stop the work of [`Self::prefetch_modules`] and free what no import used.
+    pub fn end_prefetch(&self) {
+        self.shared.prefetch.end();
     }
 
     pub(crate) fn from_state(state: &LoopState) -> Self {
@@ -113,9 +133,19 @@ impl JsHandle {
         }
     }
 
+    pub(crate) fn terminate_worker(&self) {
+        self.shared.terminating.store(true, Ordering::SeqCst);
+        self.shared.interrupt.store(true, Ordering::SeqCst);
+        self.shutdown();
+    }
+
     pub(crate) fn shutdown(&self) {
         match &self.backend {
-            Backend::QuickJs(sender) => drop(sender.send(Message::Shutdown)),
+            Backend::QuickJs(sender) => {
+                // Only a synchronous loader wait should bypass the FIFO shutdown message.
+                self.shared.shutdown_requested.store(true, Ordering::SeqCst);
+                let _ = sender.send(Message::Shutdown);
+            }
             Backend::Node(client) => client.shutdown(),
         }
     }
@@ -134,7 +164,7 @@ impl JsHandle {
         self.send(Message::Task(Box::new(move |ctx| {
             let _ = sender.send(f(&JsScope::new(ctx.clone())));
         })))?;
-        receiver.await.map_err(|_| shut_down())?
+        self.answer(receiver).await
     }
 
     /// [`JsHandle::with`] for synchronous callers on other threads.
@@ -148,7 +178,7 @@ impl JsHandle {
         self.send(Message::Task(Box::new(move |ctx| {
             let _ = sender.send(f(&JsScope::new(ctx.clone())));
         })))?;
-        receiver.recv().map_err(|_| shut_down())?
+        spin_for(SPIN, || receiver.try_recv().ok()).unwrap_or_else(|| receiver.recv().map_err(|_| shut_down())?)
     }
 
     /// Queue `f` on the JavaScript thread without waiting for it.
@@ -196,6 +226,24 @@ impl JsHandle {
     ) -> Result<R, JsError> {
         let (sender, receiver) = tokio::sync::oneshot::channel();
         self.dispatch(Reply::Async(sender), produce, convert)?;
+        self.answer(receiver).await
+    }
+
+    /// The answer of a task sent to the JavaScript thread. Most come within microseconds, so it
+    /// is polled for a moment before the caller's task waits, which can put its thread to sleep;
+    /// not on the JavaScript thread, which runs the task only once the caller yields.
+    async fn answer<R>(&self, mut receiver: tokio::sync::oneshot::Receiver<Result<R, JsError>>) -> Result<R, JsError> {
+        use tokio::sync::oneshot::error::TryRecvError;
+        if !self.on_js_thread() {
+            let polled = spin_for(SPIN, || match receiver.try_recv() {
+                Ok(answer) => Some(Some(answer)),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Closed) => Some(None),
+            });
+            if let Some(polled) = polled {
+                return polled.unwrap_or_else(|| Err(shut_down()));
+            }
+        }
         receiver.await.map_err(|_| shut_down())?
     }
 
@@ -217,6 +265,9 @@ impl JsHandle {
         self.refuse_on_js_thread()?;
         let (sender, receiver) = mpsc::channel();
         self.dispatch(Reply::Blocking(sender), produce, convert)?;
+        if let Some(answer) = spin_for(SPIN, || receiver.try_recv().ok()) {
+            return answer;
+        }
         match timeout {
             None => receiver.recv().map_err(|_| shut_down())?,
             Some(timeout) => match receiver.recv_timeout(timeout) {
@@ -268,13 +319,13 @@ impl JsHandle {
     }
 
     pub fn register_virtual_module(&self, name: impl Into<String>, module: VirtualModule) {
-        self.shared.virtual_modules.write().unwrap_or_else(|poison| poison.into_inner()).insert(name, module);
+        self.shared.modules.virtual_modules.write().unwrap_or_else(|poison| poison.into_inner()).insert(name, module);
     }
 
     /// Make module files load from memory: each `(path, source)` pair acts as a file at that
     /// absolute path, so relative imports between registered files resolve.
     pub fn register_source_files(&self, files: impl IntoIterator<Item = (std::path::PathBuf, String)>) {
-        let mut registered = self.shared.source_files.write().unwrap_or_else(|poison| poison.into_inner());
+        let mut registered = self.shared.modules.source_files.write().unwrap_or_else(|poison| poison.into_inner());
         for (path, source) in files {
             let key = crate::resolve::normalize(&path).display().to_string();
             registered.insert(key, source.into());

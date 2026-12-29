@@ -8,6 +8,7 @@ pub mod context;
 pub mod entry;
 pub mod ids;
 pub mod listing;
+mod retained_requests;
 pub mod search;
 pub mod storage;
 pub mod tree;
@@ -301,7 +302,15 @@ impl SessionManager {
         self.entries = file_entries
             .into_iter()
             .filter(|entry| entry.get("type").and_then(Value::as_str) != Some("session"))
-            .map(Entry::from_raw)
+            .map(
+                if !migrated
+                    && self.header.get("version").and_then(Value::as_u64) == Some(u64::from(CURRENT_SESSION_VERSION))
+                {
+                    Entry::from_loaded
+                } else {
+                    Entry::from_raw
+                },
+            )
             .collect();
         self.generation = next_generation();
         self.build_index();
@@ -318,7 +327,9 @@ impl SessionManager {
         for (index, entry) in self.entries.iter().enumerate() {
             self.by_id.insert(entry.id().to_string(), index);
             self.leaf = Some(entry.id().to_string());
-            if let EntryData::Label { target_id, label } = entry.data() {
+            if entry.kind() == "label"
+                && let EntryData::Label { target_id, label } = entry.data()
+            {
                 match label.as_deref().filter(|label| !label.is_empty()) {
                     Some(label) => {
                         self.labels.insert(target_id.clone(), (label.to_string(), entry.timestamp().to_string()));
@@ -443,6 +454,40 @@ impl SessionManager {
         &self.entries
     }
 
+    /// Matches the stored discriminator and `details.id` across the whole session, even off the current branch.
+    pub(crate) fn find_custom_message_ids<'a>(
+        &self,
+        custom_type: &str,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<String> {
+        let mut missing = std::collections::HashSet::new();
+        for id in ids {
+            missing.insert(id);
+        }
+        let mut found = Vec::new();
+        if missing.is_empty() {
+            return found;
+        }
+        for entry in self.entries() {
+            if entry.kind() != "custom_message" {
+                continue;
+            }
+            let raw = entry.raw();
+            if raw.get("customType").and_then(Value::as_str) != Some(custom_type) {
+                continue;
+            }
+            if let Some(id) = raw.get("details").and_then(|details| details.get("id")).and_then(Value::as_str)
+                && missing.remove(id)
+            {
+                found.push(id.to_owned());
+                if missing.is_empty() {
+                    break;
+                }
+            }
+        }
+        found
+    }
+
     pub fn entry_count(&self) -> usize {
         self.entries.len()
     }
@@ -474,6 +519,7 @@ impl SessionManager {
         self.entries
             .iter()
             .rev()
+            .filter(|entry| entry.kind() == "session_info")
             .find_map(|entry| match entry.data() {
                 EntryData::SessionInfo { name } => Some(name.as_deref().map(str::trim).unwrap_or_default().to_string()),
                 _ => None,
@@ -508,13 +554,29 @@ impl SessionManager {
 
     /// The projected entries of the current branch without copies of unedited messages: `None`
     /// stands for the entry's own message.
-    pub(crate) fn build_shared_projection(&self) -> Vec<(&Entry, Option<Vec<pi_ai::Message>>)> {
+    pub(crate) fn build_shared_projection(&self) -> Vec<context::SharedEntry<'_>> {
         context::project_path_shared(self.get_branch(None))
     }
 
     /// The finalized model context for the current leaf.
     pub fn build_session_context(&self) -> SessionContext {
-        self.build_session_projection().into_context()
+        context::context_of_path(self.get_branch(None))
+    }
+
+    /// Whether `messages`, as the session would store them, are the finalized model context for
+    /// the current leaf. A stored message went through JSON, which reads a `null` option as
+    /// absent. A check for tests and debug builds: it copies every message.
+    pub(crate) fn session_context_is(&self, messages: &[pi_ai::Message]) -> bool {
+        let stored = |message: &pi_ai::Message| {
+            serde_json::to_value(message).ok().and_then(|value| entry::parse_message_lenient(&value))
+        };
+        let projection = self.build_shared_projection();
+        let mut expected = messages.iter().map(stored);
+        projection
+            .iter()
+            .flat_map(context::shared_messages)
+            .all(|message| expected.next() == Some(Some(message.clone())))
+            && expected.next().is_none()
     }
 
     /// Alias of [`Self::build_session_context`].
@@ -558,5 +620,33 @@ mod trial_tests {
         let kept = manager.append_custom_entry("kept", None).unwrap();
         let text = std::fs::read_to_string(&file).unwrap();
         assert!(text.contains(&kept) && !text.contains(&drafted), "later entries are written as before");
+    }
+
+    #[test]
+    fn compares_messages_with_the_context_in_place() {
+        let mut manager = SessionManager::in_memory(Path::new("/tmp"));
+        let mut assistant = pi_ai::AssistantMessage::default();
+        assistant.content.push(pi_ai::ContentBlock::Text { text: "hi".into(), text_signature: None });
+        let mut loop_messages = vec![user("hello"), Message::Assistant(assistant)];
+        for message in &loop_messages {
+            manager.append_message(message).unwrap();
+        }
+        assert!(manager.session_context_is(&loop_messages));
+        assert_eq!(manager.build_session_context().messages, loop_messages);
+        // A missing, extra, or different message, or a message the projection adds, differs.
+        assert!(!manager.session_context_is(&loop_messages[..1]));
+        assert!(!manager.session_context_is(&[loop_messages.clone(), vec![user("more")]].concat()));
+        assert!(!manager.session_context_is(&[user("hello"), user("hi")]));
+        let id =
+            manager.append_custom_message_entry("note", UserContent::Text("noted".into()), Some(true), None).unwrap();
+        assert!(!manager.session_context_is(&loop_messages));
+        loop_messages = manager.build_session_context().messages;
+        assert!(manager.session_context_is(&loop_messages));
+        // So does an edit of an earlier entry.
+        let first = manager.entries()[0].id().to_string();
+        manager.append_context_edit(&first, None).unwrap();
+        assert!(!manager.session_context_is(&loop_messages));
+        assert!(manager.session_context_is(&manager.build_session_context().messages));
+        assert!(manager.get_entry(&id).is_some());
     }
 }

@@ -1,8 +1,12 @@
 //! Session events (upstream `AgentSessionEvent`) and their JSON wire form for JSON and RPC
 //! modes (upstream `modes/json-event.ts`, `docs/json.md`).
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use pi_agent::AgentEvent;
-use pi_ai::{AssistantMessageEvent, ContentBlock, Message, Model, ThinkingLevel};
+use pi_ai::stream::ArgumentDelta;
+use pi_ai::{AssistantMessage, AssistantMessageEvent, ContentBlock, Message, Model, ThinkingLevel};
 use serde_json::{Map, Value, json};
 
 use crate::cache_stats::CacheMiss;
@@ -111,7 +115,7 @@ pub enum AgentSessionEvent<'a> {
         route: &'a RoutedModel,
         reason: ModelRouteReason,
     },
-    /// A completed response re-billed cached prompt tokens (pi-rust; `showCacheMissNotices`).
+    /// A completed response re-billed cached prompt tokens (pi-rust; `notices.cacheMisses`).
     /// Sent right after its `message_end`, with the transcript notice.
     CacheMiss {
         miss: CacheMiss,
@@ -119,6 +123,70 @@ pub enum AgentSessionEvent<'a> {
     },
     /// `--max-turns` or `--max-cost` stopped the run, or kept a prompt from starting one (pi-rust).
     RunLimit(super::RunLimitStop),
+}
+
+/// Per SDK subscription. Only streams supplying whole parsed replacements need a
+/// previous argument object; never hold a replay replica here.
+#[derive(Default)]
+pub struct SdkEventMirror {
+    run: Option<u64>,
+    meta: Option<AssistantMessage>,
+    replacements: HashMap<usize, Arc<pi_ai::JsonObject>>,
+}
+
+/// A provider-supplied replacement can differ anywhere, regardless of its raw delta.
+/// Compare only these complete inputs, not a streamed parser's growing partial.
+fn arguments_changes(previous: &Map<String, Value>, current: &Map<String, Value>) -> Vec<Value> {
+    let mut changes = Vec::new();
+    let mut path: Vec<Value> = Vec::new();
+    diff_objects(previous, current, &mut path, &mut changes);
+    changes
+}
+
+fn diff_objects(
+    previous: &Map<String, Value>,
+    current: &Map<String, Value>,
+    path: &mut Vec<Value>,
+    changes: &mut Vec<Value>,
+) {
+    for (key, value) in current {
+        path.push(json!(key));
+        match previous.get(key) {
+            Some(before) => diff_value(before, value, path, changes),
+            None => changes.push(json!({"op": "set", "path": path, "value": value})),
+        }
+        path.pop();
+    }
+    for key in previous.keys() {
+        if !current.contains_key(key) {
+            path.push(json!(key));
+            changes.push(json!({"op": "delete", "path": path}));
+            path.pop();
+        }
+    }
+}
+
+fn diff_value(previous: &Value, current: &Value, path: &mut Vec<Value>, changes: &mut Vec<Value>) {
+    if previous == current {
+        return;
+    }
+    match (previous, current) {
+        (Value::String(before), Value::String(after)) if after.starts_with(before.as_str()) => {
+            changes.push(json!({"op": "append", "path": path, "text": &after[before.len()..]}));
+        }
+        (Value::Object(before), Value::Object(after)) => diff_objects(before, after, path, changes),
+        (Value::Array(before), Value::Array(after)) if after.len() >= before.len() => {
+            for (index, value) in after.iter().enumerate() {
+                path.push(json!(index));
+                match before.get(index) {
+                    Some(before) => diff_value(before, value, path, changes),
+                    None => changes.push(json!({"op": "set", "path": path, "value": value})),
+                }
+                path.pop();
+            }
+        }
+        _ => changes.push(json!({"op": "set", "path": path, "value": current})),
+    }
 }
 
 impl AgentSessionEvent<'_> {
@@ -162,12 +230,26 @@ impl AgentSessionEvent<'_> {
         self.is_upstream_event() || matches!(self, Self::RunLimit(_))
     }
 
+    /// [`to_json`](Self::to_json) as one JSONL record. A text, thinking, or tool call delta, the
+    /// bulk of a stream, is written straight from the event without building a value.
+    pub fn to_json_line(&self) -> String {
+        if let Self::Agent(AgentEvent::MessageUpdate { message, assistant_message_event }) = self
+            && let Message::Assistant(assistant) = message.as_ref()
+            && let Some(line) = delta_line(&assistant.usage, assistant_message_event)
+        {
+            return line;
+        }
+        let mut line = self.to_json().to_string();
+        line.push('\n');
+        line
+    }
+
     /// The JSON record for `--mode json` and RPC. `message_update` drops the cumulative
     /// `partial` snapshot and keeps the delta, the usage, and for `toolcall_start` the call id and name.
     pub fn to_json(&self) -> Value {
         match self {
             Self::Agent(AgentEvent::MessageUpdate { message, assistant_message_event }) => {
-                let usage = match message {
+                let usage = match message.as_ref() {
                     Message::Assistant(assistant) => serde_json::to_value(assistant.usage).unwrap_or(Value::Null),
                     _ => Value::Null,
                 };
@@ -261,9 +343,76 @@ impl AgentSessionEvent<'_> {
             Self::RunLimit(stop) => stop.to_json(),
         }
     }
+
+    /// Seed the SDK's live partial on a new run, then send only changes.
+    pub fn to_sdk_json_with(&self, mirror: &mut SdkEventMirror) -> Value {
+        let Self::Agent(AgentEvent::MessageUpdate { message, assistant_message_event: event }) = self else {
+            if matches!(self, Self::Agent(AgentEvent::MessageEnd { .. })) {
+                *mirror = SdkEventMirror::default();
+            }
+            return self.to_json();
+        };
+        let mut record = json!({"type": "message_update"});
+        record["assistantMessageEvent"] = match event {
+            AssistantMessageEvent::Done { reason, .. } => json!({"type": "done", "reason": reason}),
+            AssistantMessageEvent::Error { reason, .. } => json!({"type": "error", "reason": reason}),
+            // Only JSON/RPC lifts the call identity out of the partial.
+            AssistantMessageEvent::ToolcallStart { content_index, .. } => {
+                json!({"type": "toolcall_start", "contentIndex": content_index})
+            }
+            AssistantMessageEvent::ToolcallEnd { content_index, tool_call, .. } => {
+                let mut call = Map::new();
+                call.insert("type".into(), json!("toolCall"));
+                if let Value::Object(fields) = json!(tool_call) {
+                    call.extend(fields);
+                }
+                json!({"type": "toolcall_end", "contentIndex": content_index, "toolCall": call})
+            }
+            _ => delta_event(event),
+        };
+        let run = event.partial().and_then(pi_ai::Partial::delta_run);
+        let compact = run.is_some() && mirror.run == run;
+        if !compact {
+            mirror.run = run;
+            mirror.meta = event.partial().map(|partial| partial.without_content());
+            mirror.replacements.clear();
+            record["message"] = json!(message.as_ref());
+        } else if let Message::Assistant(assistant) = message.as_ref()
+            && !mirror.meta.as_ref().is_some_and(|previous| previous.same_but_content(assistant))
+        {
+            let meta = assistant.without_content();
+            let mut fields = json!(&meta);
+            fields.as_object_mut().unwrap().remove("content");
+            record["meta"] = fields;
+            mirror.meta = Some(meta);
+        } else {
+            record["meta"] = Value::Null;
+        }
+        if let AssistantMessageEvent::ToolcallDelta { content_index, partial, .. } = event {
+            match partial.argument_delta() {
+                Some(ArgumentDelta::Changes(edit)) => {
+                    mirror.replacements.remove(content_index);
+                    if compact {
+                        record["argumentsChanges"] = edit.to_json();
+                    }
+                }
+                Some(ArgumentDelta::Replacement(arguments)) => {
+                    let previous = mirror.replacements.insert(*content_index, Arc::clone(arguments));
+                    if compact {
+                        record["argumentsChanges"] = match previous {
+                            Some(previous) => Value::Array(arguments_changes(&previous, arguments)),
+                            None => json!([{"op": "set", "path": [], "value": arguments.as_ref()}]),
+                        };
+                    }
+                }
+                None => {}
+            }
+        }
+        record
+    }
 }
 
-fn agent_event_kind(event: &AgentEvent) -> &'static str {
+pub(super) fn agent_event_kind(event: &AgentEvent) -> &'static str {
     match event {
         AgentEvent::AgentStart => "agent_start",
         AgentEvent::AgentEnd { .. } => "agent_end",
@@ -299,7 +448,52 @@ fn agent_end(messages: &[Message], will_retry: bool) -> Value {
     json!({"type": "agent_end", "messages": messages, "willRetry": will_retry})
 }
 
+/// The `message_update` record of a delta, as `to_json` writes it.
+fn delta_line(usage: &pi_ai::Usage, event: &AssistantMessageEvent) -> Option<String> {
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Delta<'a> {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        content_index: usize,
+        delta: &'a str,
+    }
+    #[derive(serde::Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Record<'a> {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        usage: &'a pi_ai::Usage,
+        assistant_message_event: Delta<'a>,
+    }
+    let (kind, content_index, delta) = match event {
+        AssistantMessageEvent::TextDelta { content_index, delta, .. } => ("text_delta", *content_index, delta),
+        AssistantMessageEvent::ThinkingDelta { content_index, delta, .. } => ("thinking_delta", *content_index, delta),
+        AssistantMessageEvent::ToolcallDelta { content_index, delta, .. } => ("toolcall_delta", *content_index, delta),
+        _ => return None,
+    };
+    let record =
+        Record { kind: "message_update", usage, assistant_message_event: Delta { kind, content_index, delta } };
+    let mut line = serde_json::to_string(&record).ok()?;
+    line.push('\n');
+    Some(line)
+}
+
 fn delta_event(event: &AssistantMessageEvent) -> Value {
+    // Do not serialize an ever-growing partial just to remove it from each record.
+    let delta = |kind: &str, index: usize, text: &str| json!({"type": kind, "contentIndex": index, "delta": text});
+    match event {
+        AssistantMessageEvent::TextDelta { content_index, delta: text, .. } => {
+            return delta("text_delta", *content_index, text);
+        }
+        AssistantMessageEvent::ThinkingDelta { content_index, delta: text, .. } => {
+            return delta("thinking_delta", *content_index, text);
+        }
+        AssistantMessageEvent::ToolcallDelta { content_index, delta: text, .. } => {
+            return delta("toolcall_delta", *content_index, text);
+        }
+        _ => {}
+    }
     let mut value = serde_json::to_value(event).unwrap_or(Value::Null);
     if let Some(fields) = value.as_object_mut() {
         fields.remove("partial");
@@ -320,16 +514,58 @@ mod tests {
     use super::*;
 
     #[test]
+    fn delta_lines_match_the_json_records() {
+        let mut partial = AssistantMessage::empty(&Model::default());
+        partial.usage.input = 12;
+        partial.usage.cost.total = 0.1 + 0.2;
+        let message = Arc::new(Message::Assistant(partial.clone()));
+        let partial: pi_ai::Partial = partial.into();
+        for event in [
+            AssistantMessageEvent::TextDelta {
+                content_index: 1,
+                delta: "π \"q\"\n\u{2028}".into(),
+                partial: partial.clone(),
+            },
+            AssistantMessageEvent::ThinkingDelta { content_index: 0, delta: "💡".into(), partial: partial.clone() },
+            AssistantMessageEvent::ToolcallDelta {
+                content_index: 2,
+                delta: r#"{"a":"#.into(),
+                partial: partial.clone(),
+            },
+            AssistantMessageEvent::TextStart { content_index: 1, partial },
+        ] {
+            let event = AgentEvent::MessageUpdate { message: message.clone(), assistant_message_event: event };
+            let session = AgentSessionEvent::Agent(&event);
+            assert_eq!(session.to_json_line(), format!("{}\n", session.to_json()));
+        }
+    }
+
+    #[test]
+    fn compact_delta_records_match_serialized_events_without_partial() {
+        use AssistantMessageEvent::*;
+        let partial = AssistantMessage::empty(&Model::default());
+        for event in [
+            TextDelta { content_index: 1, delta: "π".into(), partial: partial.clone().into() },
+            ThinkingDelta { content_index: 2, delta: "💡".into(), partial: partial.clone().into() },
+            ToolcallDelta { content_index: 3, delta: r#"{"a":"#.into(), partial: partial.into() },
+        ] {
+            let mut expected = serde_json::to_value(&event).unwrap();
+            expected.as_object_mut().unwrap().remove("partial");
+            assert_eq!(delta_event(&event).to_string(), expected.to_string());
+        }
+    }
+
+    #[test]
     fn message_updates_carry_deltas_and_usage_only() {
         let mut partial = AssistantMessage::empty(&Model::default());
         partial.content.push(ContentBlock::text("Hel"));
         partial.usage.output = 3;
         let event = AgentEvent::MessageUpdate {
-            message: Message::Assistant(partial.clone()),
+            message: Message::Assistant(partial.clone()).into(),
             assistant_message_event: AssistantMessageEvent::TextDelta {
                 content_index: 0,
                 delta: "lo".into(),
-                partial: partial.clone(),
+                partial: partial.clone().into(),
             },
         };
         let value = AgentSessionEvent::Agent(&event).to_json();
@@ -337,18 +573,166 @@ mod tests {
         assert_eq!(value["usage"]["output"], 3);
         assert_eq!(value["assistantMessageEvent"], json!({"type": "text_delta", "contentIndex": 0, "delta": "lo"}));
         assert!(value.get("message").is_none());
+        // A fresh SDK mirror sends the full message without the snapshot fields, which
+        // the JavaScript side reattaches from its mirrored copy.
+        let mut mirror = SdkEventMirror::default();
+        let sdk = AgentSessionEvent::Agent(&event).to_sdk_json_with(&mut mirror);
+        assert_eq!(sdk["message"]["role"], "assistant");
+        assert!(sdk["assistantMessageEvent"].get("partial").is_none());
+        assert_eq!(sdk["assistantMessageEvent"]["delta"], "lo");
+        assert!(sdk.get("meta").is_none());
 
         partial.content =
             vec![ContentBlock::ToolCall(ToolCall { id: "c1".into(), name: "bash".into(), ..Default::default() })];
         let start = AgentEvent::MessageUpdate {
-            message: Message::Assistant(partial.clone()),
-            assistant_message_event: AssistantMessageEvent::ToolcallStart { content_index: 0, partial },
+            message: Message::Assistant(partial.clone()).into(),
+            assistant_message_event: AssistantMessageEvent::ToolcallStart { content_index: 0, partial: partial.into() },
         };
         let value = AgentSessionEvent::Agent(&start).to_json();
         assert_eq!(
             value["assistantMessageEvent"],
             json!({"type": "toolcall_start", "contentIndex": 0, "id": "c1", "toolName": "bash"})
         );
+    }
+
+    #[tokio::test]
+    async fn sdk_deltas_after_the_first_in_a_run_go_out_compact() {
+        use futures::StreamExt;
+        use pi_ai::stream::{MessageBuilder, event_channel};
+
+        let (sender, mut stream) = event_channel();
+        let mut builder = MessageBuilder::new(&Model::default(), sender);
+        builder.start();
+        builder.text_delta("Hel");
+        builder.text_delta("lo");
+        let call = builder.tool_call_start("c1", "bash");
+        builder.tool_call_delta(call, "{\"a\":\"h");
+        builder.tool_call_delta(call, "el");
+        builder.tool_call_delta(call, "lo");
+        builder.tool_call_delta(call, "\"}");
+        builder.finish(pi_ai::StopReason::Stop);
+
+        let mut mirror = SdkEventMirror::default();
+        let mut records = Vec::new();
+        while let Some(event) = stream.next().await {
+            let message = match event.partial() {
+                Some(partial) => partial.message().clone(),
+                None => Arc::new(Message::Assistant(event.final_message().unwrap().clone())),
+            };
+            let update = AgentEvent::MessageUpdate { message, assistant_message_event: event };
+            records.push(AgentSessionEvent::Agent(&update).to_sdk_json_with(&mut mirror));
+        }
+        let kinds: Vec<&str> = records.iter().map(|r| r["assistantMessageEvent"]["type"].as_str().unwrap()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "start",
+                "text_start",
+                "text_delta",
+                "text_delta",
+                "text_end",
+                "toolcall_start",
+                "toolcall_delta",
+                "toolcall_delta",
+                "toolcall_delta",
+                "toolcall_delta",
+                "toolcall_end",
+                "done"
+            ]
+        );
+        // Non-delta updates carry the full message, as does the first delta of each run:
+        // the second text delta (record 3) and the toolcall deltas after the run opens
+        // (record 8, once the first piece went out whole) are the compact ones.
+        for (index, kind) in kinds.iter().enumerate() {
+            let record = &records[index];
+            let full = !matches!(index, 3 | 8 | 9);
+            assert_eq!(record.get("message").is_some(), full, "{kind} record: {record}");
+            assert!(record["assistantMessageEvent"].get("partial").is_none(), "{kind} record: {record}");
+        }
+        // Later deltas in the run are compact: delta only, content-free `meta` when fields
+        // changed, and for tool calls just the changes to the parsed arguments.
+        assert_eq!(records[5]["assistantMessageEvent"], json!({"type":"toolcall_start", "contentIndex":1}));
+        assert_eq!(records[5]["message"]["content"][1]["id"], "c1");
+        assert_eq!(records[5]["message"]["content"][1]["name"], "bash");
+        assert_eq!(records[10]["assistantMessageEvent"]["toolCall"]["type"], "toolCall");
+        let second_text = &records[3];
+        assert_eq!(second_text["assistantMessageEvent"]["delta"], "lo");
+        assert_eq!(second_text.get("meta"), Some(&Value::Null));
+        let third_call = &records[8];
+        assert!(third_call.get("arguments").is_none());
+        assert_eq!(third_call["argumentsChanges"], json!([{"op": "append", "path": ["a"], "text": "lo"}]));
+        let done = &records[11];
+        assert!(done["assistantMessageEvent"].get("message").is_none());
+        assert_eq!(done["message"]["role"], "assistant");
+    }
+
+    #[tokio::test]
+    async fn sdk_long_tool_deltas_do_not_retain_partials_or_queue_argument_prefixes() {
+        use futures::StreamExt;
+        use pi_ai::{MessageBuilder, event_channel};
+
+        let (sender, mut stream) = event_channel();
+        let mut builder = MessageBuilder::new(&Model::default(), sender);
+        builder.start();
+        let handle = builder.tool_call_start("c", "write");
+        builder.tool_call_delta(handle, r#"{"data":""#);
+        for _ in 0..2048 {
+            builder.tool_call_delta(handle, "🦀");
+        }
+        builder.tool_call_delta(handle, r#""}"#);
+        builder.finish(pi_ai::StopReason::ToolUse);
+
+        let mut mirror = SdkEventMirror::default();
+        let mut compact = 0;
+        while let Some(event) = stream.next().await {
+            let AssistantMessageEvent::ToolcallDelta { partial, .. } = &event else { continue };
+            let message = partial.message().clone();
+            let owners = Arc::strong_count(&message);
+            let update = AgentEvent::MessageUpdate { message, assistant_message_event: event };
+            let record = AgentSessionEvent::Agent(&update).to_sdk_json_with(&mut mirror);
+            let AgentEvent::MessageUpdate { message, .. } = &update else { unreachable!() };
+            assert_eq!(owners, Arc::strong_count(message));
+            if record.get("message").is_none() {
+                assert!(record.to_string().len() < 256);
+                compact += 1;
+            }
+        }
+        assert_eq!(compact, 2048);
+    }
+
+    #[tokio::test]
+    async fn sdk_preserves_provider_parsed_replacements_and_usage() {
+        use futures::StreamExt;
+        use pi_ai::{DeltaEvents, event_channel};
+
+        let (sender, mut stream) = event_channel();
+        let mut message = AssistantMessage::empty(&Model::default());
+        message.content.push(ContentBlock::ToolCall(ToolCall::default()));
+        let mut deltas = DeltaEvents::new();
+        for (index, arguments) in
+            [json!({"a": "hey", "b": 2}), json!({"a": "hey!"}), json!({"a": "new"})].into_iter().enumerate()
+        {
+            message.usage.output = index as u64;
+            deltas.tool_arguments_parsed(&mut message, &sender, 0, arguments.as_object().unwrap().clone(), "raw");
+        }
+        drop(sender);
+        let mut mirror = SdkEventMirror::default();
+        let mut records = Vec::new();
+        while let Some(event) = stream.next().await {
+            let message = event.partial().unwrap().message().clone();
+            let update = AgentEvent::MessageUpdate { message, assistant_message_event: event };
+            records.push(AgentSessionEvent::Agent(&update).to_sdk_json_with(&mut mirror));
+        }
+        assert_eq!(records[0]["message"]["content"][0]["arguments"]["b"], 2);
+        assert_eq!(records[1]["meta"]["usage"]["output"], 1);
+        assert_eq!(
+            records[1]["argumentsChanges"],
+            json!([
+                {"op": "append", "path": ["a"], "text": "!"},
+                {"op": "delete", "path": ["b"]}
+            ])
+        );
+        assert_eq!(records[2]["argumentsChanges"], json!([{"op": "set", "path": ["a"], "value": "new"}]));
     }
 
     #[test]

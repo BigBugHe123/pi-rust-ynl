@@ -41,8 +41,10 @@ impl ApiProvider for JsApiProvider {
             return error_stream(model, StopReason::Error, "The extension that registered this API has shut down");
         };
         let (sender, stream) = pi_ai::event_channel();
+        // The JavaScript thread pushes the events.
+        let stream = stream.fed_from_another_thread();
         let key = runner.next_id();
-        lock(&runner.sinks).insert(key, sender.clone());
+        lock(&runner.sinks).insert(key, super::convert::JsSink::new(sender.clone()));
         let signal = runner.signal_for(&options.cancel);
         let (method, mut args) = match &self.target {
             StreamTarget::Provider(name) => ("providerStream", vec![json!(name)]),
@@ -373,11 +375,17 @@ impl ExtensionRunner {
         &self,
         model: &Model,
         context: &Context,
-        options: StreamOptions,
+        mut options: StreamOptions,
     ) -> AssistantMessageEventStream {
         let previous = lock(&self.apis).get(&model.api).map(|(previous, _)| previous.clone());
         match previous {
-            Some(Some(provider)) => provider.stream(model, context, options),
+            Some(Some(provider)) => {
+                // A direct provider call skips pi-ai's dispatch, which does this.
+                if let Some(level) = options.reasoning.filter(|level| level.is_mode()) {
+                    options.reasoning = Some(pi_ai::simple_options::request_thinking_level(model, level));
+                }
+                provider.stream(model, context, options)
+            }
             Some(None) => {
                 error_stream(model, StopReason::Error, format!("No provider registered for API: {}", model.api))
             }

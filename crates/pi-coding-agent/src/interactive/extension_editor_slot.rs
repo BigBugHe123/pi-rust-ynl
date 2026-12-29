@@ -27,10 +27,34 @@ impl InteractiveMode {
 
     /// The text of the editor shown now.
     pub(super) fn current_editor_text(&self) -> String {
-        let custom = self.state.borrow().extensions.editor.clone();
-        match custom.and_then(|editor| call_js(&editor, "getText", Vec::new())) {
+        let Some(editor) = self.state.borrow().extensions.editor.clone() else {
+            return self.editor.get_expanded_text();
+        };
+        match call_js(&editor, "getExpandedText", Vec::new()).or_else(|| call_js(&editor, "getText", Vec::new())) {
             Some(Value::String(text)) => text,
-            _ => self.editor.get_text(),
+            _ => self.state.borrow().extensions.mirror.editor_text(),
+        }
+    }
+
+    fn custom_editor_draft(&self) -> Result<Value, String> {
+        let state = self.state.borrow();
+        let (Some(editor), Some(host)) = (&state.extensions.editor, &state.extensions.editor_host) else {
+            return Ok(Value::Null);
+        };
+        let args = vec![pi_js::HostValue::Ref(editor.borrow().js().clone())];
+        host.blocking_call_method("getEditorDraft", args).map(pi_js::HostValue::into_json).map_err(|e| e.message)
+    }
+
+    /// Whether the editor shown now has its completion list open or loading, which an editor that replaces it opens again.
+    fn current_editor_completes(&self) -> bool {
+        let custom = self.state.borrow().extensions.editor.clone();
+        match custom {
+            Some(editor) => {
+                let pending = editor.try_borrow().ok().and_then(|js| js.js().blocking_get("autocompletePending").ok());
+                pending.is_some_and(|pending| !pending.into_json().is_null())
+                    || call_js(&editor, "isShowingAutocomplete", Vec::new()) == Some(Value::Bool(true))
+            }
+            None => self.editor.editor().is_autocompleting(),
         }
     }
 
@@ -58,7 +82,6 @@ impl InteractiveMode {
     /// While an extension dialog is open, the new editor waits behind it and shows when the last
     /// dialog closes, so the dialog stays visible and answerable (upstream #11431).
     pub(super) fn set_custom_editor(&self, factory: Option<ComponentFactory>) {
-        let text = self.current_editor_text();
         if !self.dialog_open() {
             self.selector.dispose_active();
         }
@@ -69,29 +92,82 @@ impl InteractiveMode {
             }
         }
         let Some(factory) = factory else {
+            let (text, completing) = (self.current_editor_text(), self.current_editor_completes());
+            let draft = match self.custom_editor_draft() {
+                Ok(value) if !value.is_null() => Some(value),
+                Ok(_) => None,
+                Err(error) => {
+                    self.show_error(&error);
+                    None
+                }
+            };
             let restored = {
                 let mut state = self.extensions_state();
                 state.bump("editor");
+                state.editor_host = None;
                 if let Some(old) = state.editor.take() {
                     dispose(&old);
                 }
                 state.default_editor.clone()
             };
-            self.editor.set_text(&text);
+            if let Some(draft) = draft {
+                if !serde_json::from_value(draft).is_ok_and(|draft| self.editor.editor().restore_draft(draft)) {
+                    self.show_error("Could not restore the editor position");
+                    self.editor.set_text(&text);
+                }
+            } else if self.editor.get_expanded_text() != text {
+                self.editor.set_text(&text);
+            }
             if let Some(default) = restored {
                 self.mount_editor(default);
+            }
+            if completing {
+                self.editor.editor().request_autocomplete();
             }
             return;
         };
         let settings = self.settings();
         let (padding, visible) = (settings.editor_padding_x(), settings.autocomplete_max_visible());
+        let host = match factory.host() {
+            Ok(host) => host,
+            Err(error) => return self.show_error(&error),
+        };
+        let startup = !self.is_ready();
         self.build_component("editor".into(), factory, move |mode, js| {
+            // Read now, not before the factory ran, so keys typed meanwhile are kept.
+            let (text, completing) = (mode.current_editor_text(), mode.current_editor_completes());
+            let draft = if mode.has_custom_editor() {
+                match mode.custom_editor_draft() {
+                    Ok(draft) => draft,
+                    Err(error) => {
+                        js.dispose();
+                        return mode.show_error(&error);
+                    }
+                }
+            } else if startup || !text.is_empty() {
+                json!(mode.editor.editor().draft(startup))
+            } else {
+                Value::Null
+            };
+            let args = vec![pi_js::HostValue::Ref(js.js().clone()), json!(text).into(), draft.into()];
+            if let Err(error) = host.blocking_call_method("setEditorDraft", args) {
+                js.dispose();
+                return mode.show_error(&error.message);
+            }
+            if !mode.has_custom_editor() {
+                mode.editor.editor().discard_draft();
+            }
+            mode.extensions_state().editor_host = Some(host);
+            mode.extensions_state().mirror.set_editor_text(&text);
             let editor = Rc::new(RefCell::new(js));
-            call_js(&editor, "setText", vec![json!(text)]);
             call_js(&editor, "setPaddingX", vec![json!(padding)]);
             call_js(&editor, "setAutocompleteMaxVisible", vec![json!(visible)]);
             if let Some(old) = mode.extensions_state().editor.replace(editor.clone()) {
                 dispose(&old);
+            }
+            mode.attach_custom_editor_autocomplete();
+            if completing {
+                call_js(&editor, "tryTriggerAutocomplete", Vec::new());
             }
             mode.mount_editor(editor);
         });
@@ -102,6 +178,16 @@ impl InteractiveMode {
         if !dialog_open {
             self.selector.dispose_active();
         }
+        let custom = self.extensions_state().editor.clone();
+        self.ui.extension_transcript.mount(custom.as_ref());
+        let embeds = custom.is_some_and(|editor| {
+            editor.borrow().js().blocking_get("__piWorkingStatus").is_ok_and(|v| !v.is_undefined())
+        });
+        {
+            let mut state = self.extensions_state();
+            state.editor_embeds_status = embeds;
+            state.editor_status_frame = None;
+        }
         self.selector.set_editor(editor.clone());
         self.place_status_indicator();
         if !dialog_open {
@@ -110,30 +196,13 @@ impl InteractiveMode {
         self.request_render();
     }
 
-    /// Whether the working status goes into the editor border: only the default editor draws it,
-    /// and a harbor box keeps its border free of labels.
-    pub(super) fn embeds_working_status(&self) -> bool {
-        let harbor = self.state.borrow().chat_style.prompt_layout == Some(PromptLayout::Harbor);
-        self.editor.embed_working_status() && !self.has_custom_editor() && !harbor
-    }
-
-    /// Put the active status indicator where the editor shown now wants it.
-    fn place_status_indicator(&self) {
-        let Some(active) = self.state.borrow().active_status.clone() else { return };
-        self.ui.status.borrow_mut().clear();
-        self.editor.set_working_status_indicator(None);
-        let embed = self.embeds_working_status();
-        if embed {
-            self.editor.set_working_status_indicator(Some(active));
-        } else {
-            self.ui.status.borrow_mut().add_child(active);
-        }
-        self.state.borrow_mut().active_status_embedded = embed;
-    }
-
     /// An event of the custom editor, handled as the default editor would.
     pub(super) fn handle_custom_editor_event(&self, kind: &str, value: Option<String>) {
         match kind {
+            "submit" if !self.is_ready() => {
+                self.set_extension_editor_text(value.as_deref().unwrap_or_default());
+                self.show_startup_pending();
+            }
             "submit" => {
                 self.editor.set_text("");
                 self.handle_submit(value.as_deref().unwrap_or_default());
@@ -215,6 +284,11 @@ impl InteractiveMode {
         let layout = match prompt_layout {
             Some(PromptLayout::Caret) => EditorLayout::Caret(prompt()),
             Some(PromptLayout::Harbor) => EditorLayout::Harbor(prompt()),
+            Some(PromptLayout::Rail) => EditorLayout::Rail,
+            Some(PromptLayout::SpacedRail | PromptLayout::Spaced) => EditorLayout::Spaced {
+                rail: prompt_layout == Some(PromptLayout::SpacedRail),
+                metadata: self.state.borrow().chat_style.prompt_metadata.clone(),
+            },
             Some(PromptLayout::Frame) | None => EditorLayout::Lines,
         };
         self.editor.editor().set_layout(layout);
@@ -222,12 +296,23 @@ impl InteractiveMode {
 
     /// Message prefixes, collapsed thinking, and the editor frame and border; rebuilds the chat.
     pub(super) fn set_chat_style(&self, style: ChatStyle) {
+        let messages_changed = {
+            let current = &self.state.borrow().chat_style;
+            current.user_prefix != style.user_prefix
+                || current.user_message_style != style.user_message_style
+                || current.assistant_prefix != style.assistant_prefix
+                || current.collapse_thinking != style.collapse_thinking
+        };
         let rounded = style.rounded_editor || style.prompt_layout == Some(PromptLayout::Frame);
         self.editor.editor().set_rounded(rounded);
         self.state.borrow_mut().chat_style = style.clone();
         self.update_prompt_layout(self.session().is_streaming());
         self.update_editor_border_color();
         self.place_status_indicator();
+        if !messages_changed {
+            self.request_render();
+            return;
+        }
         let mut messages = self.ui.chat.borrow().children.clone();
         messages.extend(self.state.borrow().streaming_component.clone().map(|component| component as ComponentRef));
         for child in &messages {
@@ -280,18 +365,21 @@ impl InteractiveMode {
         let expanded = self.state.borrow().tool_output_expanded;
         mirror.tools_expanded.store(expanded, std::sync::atomic::Ordering::SeqCst);
         mirror.fullscreen.store(self.tui().is_viewport(), std::sync::atomic::Ordering::SeqCst);
+        mirror.sync_cursor(self.tui().get_show_hardware_cursor());
         let (columns, rows) = {
             let terminal = self.terminal.borrow();
             (terminal.columns(), terminal.rows())
         };
         // A render after a resize can run before this sync and read the old size.
         if mirror.set_size(columns, rows) {
+            self.apply_slot_widths();
             self.request_render();
         }
         let mut footer = self.footer_data.borrow_mut();
         let branch = footer.git_branch();
         mirror.set_footer(branch, footer.extension_statuses(), footer.available_provider_count());
         drop(footer);
+        self.sync_editor_status(columns);
         self.sync_run_footer(&mirror);
         self.sync_extension_overlays();
     }

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use pi_agent::{AgentToolResult, ToolReach};
 use pi_js::{HostValue, JsError};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 use super::convert::prompt_options_from_json;
 use super::ops::{Args, error};
@@ -15,21 +15,43 @@ use crate::agent_session::{AgentSession, ModelRuntime, lock};
 use crate::session::SessionManager;
 
 fn entry_json(entry: &crate::session::Entry) -> Value {
-    serde_json::to_value(entry.raw()).unwrap_or(Value::Null)
+    let mut raw = entry.raw().clone();
+    // Older files store a compaction checkpoint's `systemMessage` without a role (the
+    // bare `SystemMessage`); hand extensions the form upstream writes so re-appending
+    // what `getEntries()` returned cannot fail on the missing field.
+    if raw.get("type").and_then(Value::as_str) == Some("compaction")
+        && let Some(system) = raw.get_mut("systemMessage").and_then(Value::as_object_mut)
+    {
+        system.entry("role").or_insert_with(|| Value::String("system".to_string()));
+    }
+    Value::Object(raw)
 }
 
+/// pi-rust: the tree as flat nodes with child indexes, which `context.js` links into upstream's
+/// nested `getTree()`. A nested reply is as deep as the session is long, and building, writing
+/// and dropping it recursed once per level: quadratic time, then a stack overflow.
 fn tree_json(manager: &SessionManager) -> Value {
     let tree = manager.get_tree();
-    fn node(tree: &crate::session::SessionTree<'_>, index: usize) -> Value {
-        let current = tree.node(index);
-        let children: Vec<Value> = current.children.iter().map(|child| node(tree, *child)).collect();
-        let mut value = json!({"entry": entry_json(current.entry), "children": children});
-        if let Some(label) = &current.label {
-            value["label"] = json!(label);
-        }
-        value
-    }
-    tree.roots.iter().map(|root| node(&tree, *root)).collect()
+    let nodes: Value = tree
+        .nodes
+        .iter()
+        .map(|node| {
+            let mut value = Map::new();
+            value.insert("entry".into(), entry_json(node.entry));
+            value.insert("children".into(), json!(node.children));
+            if let Some(label) = &node.label {
+                value.insert("label".into(), json!(label));
+            }
+            if let Some(timestamp) = &node.label_timestamp {
+                value.insert("labelTimestamp".into(), json!(timestamp));
+            }
+            Value::Object(value)
+        })
+        .collect();
+    let mut reply = Map::new();
+    reply.insert("nodes".into(), nodes);
+    reply.insert("roots".into(), json!(tree.roots));
+    Value::Object(reply)
 }
 
 fn read_session(session: &AgentSession, method: &str, args: &Args) -> Result<Value, JsError> {
@@ -38,13 +60,20 @@ fn read_session(session: &AgentSession, method: &str, args: &Args) -> Result<Val
 
 /// pi-rust `entriesSince(generation, count)`: the entries after the first `count`, which the
 /// caller holds from `generation`, or all of them (`start` 0) when the entries were replaced.
+/// The leaf comes in the same read, so it never names an entry the caller lacks.
 fn entries_since(manager: &SessionManager, args: &Args) -> Value {
     let entries = manager.entries();
     let held = usize::try_from(args.u64(3)).unwrap_or(usize::MAX);
     let current = args.json(2).as_u64() == Some(manager.generation()) && held <= entries.len();
     let start = if current { held } else { 0 };
-    let added: Vec<Value> = entries[start..].iter().map(entry_json).collect();
-    json!({"generation": manager.generation(), "start": start, "entries": added})
+    let added: Value = entries[start..].iter().map(entry_json).collect();
+    // Built by hand: `json!` would copy every entry once more.
+    let mut reply = Map::new();
+    reply.insert("generation".into(), json!(manager.generation()));
+    reply.insert("start".into(), json!(start));
+    reply.insert("entries".into(), added);
+    reply.insert("leaf".into(), json!(manager.leaf_id()));
+    Value::Object(reply)
 }
 
 /// `ctx.sessionManager` methods (upstream `ReadonlySessionManager`); method arguments start at 2.
@@ -80,6 +109,15 @@ pub(super) fn read_manager(manager: &SessionManager, method: &str, args: &Args) 
         }
         "getHeader" => serde_json::to_value(manager.header_raw()).unwrap_or(Value::Null),
         "getEntries" => manager.entries().iter().map(entry_json).collect(),
+        "findCustomMessageIds" => {
+            let custom_type = args.str(2)?;
+            let ids = args.json(3);
+            let ids = ids
+                .as_array()
+                .filter(|ids| ids.iter().all(Value::is_string))
+                .ok_or_else(|| JsError::type_error("Expected an array of string IDs"))?;
+            json!(manager.find_custom_message_ids(&custom_type, ids.iter().filter_map(Value::as_str)))
+        }
         "entriesSince" => entries_since(manager, args),
         "getTree" => tree_json(manager),
         "getSessionName" => json!(manager.session_name()),
@@ -191,6 +229,9 @@ pub(crate) fn tool_info_json(info: &crate::agent_session::ToolInfo) -> Value {
         "exposure": info.exposure,
         "sourceInfo": {"path": info.source_path, "source": info.source},
     });
+    if let Some(schema) = &info.output_schema {
+        value["outputSchema"] = schema.clone();
+    }
     if !info.prompt_guidelines.is_empty() {
         value["promptGuidelines"] = json!(info.prompt_guidelines);
     }
@@ -273,12 +314,19 @@ fn action(runner: &ExtensionRunner, session: &Arc<AgentSession>, name: &str, arg
             session.append_custom_entry(&args.str(1)?, data);
             Ok(done)
         }
+        "appendUsage" => {
+            session.append_extension_usage(&args.json(1));
+            Ok(done)
+        }
         "setSessionName" => session.set_session_name(&args.str(1)?).map(|_| done).map_err(error),
         "getSessionName" => Ok(json!(session.session_name())),
         "setLabel" => session.set_label(&args.str(1)?, args.opt_str(2).as_deref()).map(|_| done).map_err(error),
         "getActiveTools" => Ok(json!(session.active_tool_names())),
         "getAllTools" => Ok(session.all_tools().iter().map(all_tools_entry).collect()),
         "toolReaches" => Ok(tool_reaches(session, &args.str(1)?, &args.json(2))),
+        "pendingNamespaces" => {
+            Ok(session.pending_namespaces().into_iter().map(|pending| json!(pending.namespace)).collect())
+        }
         "getSettings" => Ok(serde_json::to_value(session.settings().settings()).unwrap_or(Value::Null)),
         "setSettings" => {
             let scope = match args.str(1)?.as_str() {
@@ -306,7 +354,8 @@ fn action(runner: &ExtensionRunner, session: &Arc<AgentSession>, name: &str, arg
     }
 }
 
-fn context(runner: &ExtensionRunner, session: &Arc<AgentSession>, name: &str, target: u64) -> Result<Value, JsError> {
+fn context(runner: &ExtensionRunner, session: &Arc<AgentSession>, name: &str, args: &Args) -> Result<Value, JsError> {
+    let target = args.u64(0);
     let runner = runner.target_runner(target);
     Ok(match name {
         "assertActive" if runner.is_stale() => {
@@ -319,7 +368,7 @@ fn context(runner: &ExtensionRunner, session: &Arc<AgentSession>, name: &str, ta
         "model" => json!(session.model()),
         "scopedModels" => scoped_models_json(&session.scoped_models()),
         "thinkingLevel" => json!(session.thinking_level().as_str()),
-        "isIdle" => json!(session.is_idle()),
+        "isIdle" => json!(session.is_idle_for_extensions()),
         "isProjectTrusted" => json!(session.settings().is_project_trusted()),
         "signal" => match session.agent().signal() {
             Some(token) => json!(runner.signal_for(&token)),
@@ -334,8 +383,13 @@ fn context(runner: &ExtensionRunner, session: &Arc<AgentSession>, name: &str, ta
         }
         "hasPendingMessages" => json!(session.pending_message_count() > 0),
         "shutdown" => {
+            let then = args.json(1);
+            let next = (!then.is_null())
+                .then(|| serde_json::from_value(then))
+                .transpose()
+                .map_err(|err| error(format!("ctx.shutdown: invalid then: {err}")))?;
             if let Some(shutdown) = runner.bindings().shutdown {
-                shutdown();
+                shutdown(next);
             }
             Value::Null
         }
@@ -390,7 +444,7 @@ pub(crate) fn sync(runner: &ExtensionRunner, op: &str, args: &Args) -> Result<Ho
             let target = args.u64(0);
             let session = runner.target_session(target)?;
             match group {
-                "ctx" => context(runner, &session, name, target)?,
+                "ctx" => context(runner, &session, name, args)?,
                 "session" => read_session(&session, &args.str(1)?, args)?,
                 "models" if name == "contextProvider" => {
                     // A withSession context can outlive its worker. Provider callbacks and the
@@ -458,12 +512,16 @@ mod tests {
         let mut manager = SessionManager::in_memory(std::path::Path::new("/work"));
         let first = manager.append_custom_entry("a", None).unwrap();
         let (all, ids) = since(&manager, &Value::Null, 0);
-        assert_eq!((all["start"].clone(), ids), (json!(0), vec![first]));
+        assert_eq!((all["start"].clone(), ids), (json!(0), vec![first.clone()]));
         let generation = all["generation"].clone();
         assert_eq!(since(&manager, &generation, 1).1, Vec::<String>::new());
         let second = manager.append_custom_entry("b", None).unwrap();
         let (added, ids) = since(&manager, &generation, 1);
+        assert_eq!(added["leaf"], json!(second));
         assert_eq!((added["start"].clone(), ids), (json!(1), vec![second]));
+        // A leaf move appends nothing, but the next read reports it.
+        manager.branch(&first).unwrap();
+        assert_eq!(since(&manager, &generation, 2).0["leaf"], json!(first));
 
         manager.new_session(NewSessionOptions::default()).unwrap();
         let third = manager.append_custom_entry("c", None).unwrap();

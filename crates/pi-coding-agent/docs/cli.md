@@ -1,6 +1,6 @@
 # CLI commands and flags
 
-Run `pi --help` to see all options. This page explains session working directories and the commands that pi-rust adds: `pi completion`, `pi doctor`, `pi sessions`, `pi stats`, `pi extensions`, the run limits, and structured output.
+Run `pi --help` to see all options. This page explains session working directories and the commands that pi-rust adds: `pi completion`, `pi doctor`, `pi sessions`, `pi stats`, `pi extensions`, commands from extensions, the run limits, and structured output.
 
 pi-rust also adds `--fast`. It turns on fast mode for one run. See [Fast mode](providers.md#fast-mode-pi-rust-extension).
 
@@ -208,6 +208,15 @@ pi config
 - Third-party extensions are executable code. Install only sources that you trust.
 - Use the [marketplace](marketplace.md) to find native Rust extensions in the signed release catalog.
 
+## Commands from extensions
+
+An installed package can add commands and flags to pi. For example, a package can add `pi agents` or `pi --bg "<prompt>"`. `pi --help` lists them under "Extension Commands", and the completion scripts include them. To declare them, see [Shell commands](../../../docs/extensions/native-protocol.md#shell-commands).
+
+- Only installed user packages add commands. Project packages (`-l`), `-e`, and disabled packages add none, so a project cannot change what `pi <name>` runs.
+- A command of pi always wins. A package cannot replace `pi update` or `--model`. With `--version` or `--help` beside a flag of a package, pi answers itself.
+- `pi <name>` runs the command only when `<name>` is the first argument. Without a package that adds `<name>`, the word stays a prompt. To send the word as a prompt when a package adds it, use `pi -- <name>`.
+- If two packages add the same name, pi uses the first one in `settings.json` and shows a warning.
+
 ## Extension runtime
 
 pi-rust runs extensions on QuickJS by default. It can also run them on Node 22 or later.
@@ -216,8 +225,8 @@ pi-rust runs extensions on QuickJS by default. It can also run them on Node 22 o
 # Run extensions on Node.
 pi --extension-runtime node
 
-# Use Node only for packages that need it.
-pi --extension-runtime auto
+# Use Node when an extension package requires Node 24.15 or later.
+PI_NODE_PATH=/opt/node24/bin/node pi --extension-runtime auto
 
 # The same as --extension-runtime node, from the environment.
 PI_EXTENSION_RUNTIME=node pi
@@ -230,10 +239,13 @@ PI_NODE_PATH=/opt/node22/bin/node pi --extension-runtime node
 | --- | --- |
 | `quickjs` | The embedded QuickJS engine. This is the default. |
 | `node` | A `node` process. |
-| `auto` | Node when a loaded package requests `pi.runtime: "node"` or pi finds a `.node` addon in the package or its installed runtime dependencies. Otherwise QuickJS. |
+| `auto` | Node for an extension package that requests `pi.runtime: "node"`, declares `pi.extensions` and an `engines.node` range requiring a higher Node major than QuickJS, or ships a `.node` addon in its tree or installed runtime dependencies. Otherwise QuickJS. |
 
 - pi reads the choice from `--extension-runtime`, then `PI_EXTENSION_RUNTIME`, then `extensionRuntime` in the project settings, then in the global settings.
-- pi finds `node` in `PI_NODE_PATH`, then on `PATH`.
+- pi uses `PI_NODE_PATH` if set, otherwise the first `node` on `PATH`. It does not search for a version that matches each package. The selected engine runs all extensions in the session.
+- For example, `>=24.15.0` selects Node in `auto`; `>=22.19.0` alone does not. Default and explicit QuickJS do not check package engines.
 - If Node is missing, older than version 22, or does not start, pi shows one warning and uses QuickJS.
+
+On QuickJS, pi caches the JavaScript it generates for larger extension files in `~/.pi/agent/cache/pi-js` (or `cache/pi-js` under your agent directory). Pi checks the file contents on each launch, so edits and package updates take effect without clearing the cache. You can delete this directory to reclaim disk space.
 
 See [Node backend](../../../docs/agents/node-compat.md#node-backend) for how the backend works.

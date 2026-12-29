@@ -1,7 +1,7 @@
 //! The transcript: messages, tool rows, notices, and status lines (upstream `addMessageToChat`,
 //! `renderSessionItems`, `showStatus`, `showError`, and `showWarning`).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -15,7 +15,7 @@ use super::components::{
     RenderOptions, ThemedText, ToolDisplay, ToolExecutionComponent, ToolExecutionOptions, UserMessageComponent,
     set_component_expanded,
 };
-use super::mode::{InteractiveMode, LastStatus};
+use super::mode::{CacheWarmingNotice, InteractiveMode, LastStatus};
 use super::renderers::{McpRenderer, ToolResultView, builtin_renderer};
 use super::util::format_tokens;
 use crate::cache_stats::{CacheMiss, cache_miss_notice, collect_cache_misses, format_cache_warming_usage};
@@ -25,8 +25,10 @@ use crate::messages::{
     BashExecutionMessage, BranchSummaryMessage, CompactionSummaryMessage, CustomMessage, CustomRole,
 };
 use crate::resources::parse_skill_block;
+use crate::resources::paths::resolve_link_url;
 use crate::session::entry::{Entry, EntryData};
 use crate::session::session_entry_to_context_messages;
+use crate::settings::schema::Notice;
 use crate::theme::{ThemeColor, get_markdown_theme, theme};
 
 /// One transcript item of a session replay.
@@ -55,11 +57,14 @@ pub(super) fn abort_message(retry_attempt: u32) -> String {
 }
 
 impl InteractiveMode {
-    /// Markdown theme with the code block indent setting, and the mermaid transformer.
+    /// Markdown theme with the code block indent and link settings, and the mermaid transformer.
     pub(super) fn render_options(&self) -> RenderOptions {
         let settings = self.settings();
         let mut markdown_theme = get_markdown_theme();
         markdown_theme.code_block_indent = Some(settings.code_block_indent());
+        let cwd = self.session().cwd().to_path_buf();
+        markdown_theme.resolve_link = Some(Rc::new(move |href: &str| resolve_link_url(href, &cwd)));
+        markdown_theme.show_link_urls = settings.show_link_urls();
         let mode_source = settings.clone();
         let mermaid = create_mermaid_markdown_transformer(MermaidTransformerOptions {
             get_mode: Arc::new(move || mode_source.mermaid_rendering_mode()),
@@ -153,6 +158,14 @@ impl InteractiveMode {
         }
     }
 
+    pub(super) fn refresh_tool_renderers(&self) {
+        let children = self.ui.chat.borrow().children.clone();
+        super::components::for_each_tool(&children, |tool| {
+            tool.refresh_display(|name| self.tool_display(name));
+        });
+        self.request_render();
+    }
+
     /// Built-in renderer, a registered tool without one, or an unknown tool.
     fn tool_display(&self, name: &str) -> ToolDisplay {
         if let Some(renderer) = self.extension_tool_renderer(name) {
@@ -217,10 +230,10 @@ impl InteractiveMode {
                         if let Some(user_message) = user_message.filter(|text| !text.is_empty()) {
                             self.add_spacer();
                             let message = UserMessageComponent::with_meta(&user_message, &options, meta);
-                            self.add_to_chat(component(message));
+                            self.add_message_row(component(message));
                         }
                     }
-                    None => self.add_to_chat(component(UserMessageComponent::with_meta(&text, &options, meta))),
+                    None => self.add_message_row(component(UserMessageComponent::with_meta(&text, &options, meta))),
                 }
                 if populate_history {
                     self.editor.add_to_history(&text);
@@ -235,7 +248,7 @@ impl InteractiveMode {
                 let entry_id = meta.as_ref().map(|meta| meta.id.clone());
                 let mut component = AssistantMessageComponent::with_meta(Some(assistant), hide, &label, options, meta);
                 self.apply_message_display(&mut component, entry_id);
-                self.add_to_chat(Rc::new(RefCell::new(component)));
+                self.add_message_row(Rc::new(RefCell::new(component)));
             }
             Message::Custom(_) => self.add_custom_role_message(message),
             Message::System(_) | Message::ToolResult(_) => {}
@@ -317,7 +330,7 @@ impl InteractiveMode {
     pub(super) fn render_session_items(&self, items: Vec<RenderItem>, update_footer: bool, populate_history: bool) {
         self.state.borrow_mut().pending_tools.clear();
         let session = self.session();
-        let cache_misses = if self.settings().show_cache_miss_notices() {
+        let cache_misses = if self.settings().notices().shown(Notice::CacheMisses) {
             let manager = session.session_manager();
             collect_cache_misses(manager.entries(), session.model_runtime().as_ref())
         } else {
@@ -375,18 +388,37 @@ impl InteractiveMode {
         self.request_render();
     }
 
-    fn add_cache_warming_usage(&self, usage: &crate::session::entry::UsageEntry) {
-        if !self.settings().show_cache_miss_notices() {
+    pub(super) fn add_cache_warming_usage(&self, usage: &crate::session::entry::UsageEntry) {
+        if !self.settings().notices().shown(Notice::CacheWarming) {
             return;
         }
-        let text = format_cache_warming_usage(usage);
+        let cost = usage.usage.cost.total;
+        let extended = self.state.borrow().cache_warming_notice.as_ref().is_some_and(|last| {
+            let chat = self.ui.chat.borrow();
+            let extends = last.note == usage.note
+                && chat.children.last().is_some_and(|child| pi_tui::same_component(child, &last.text));
+            if extends {
+                last.total_cost.set(last.total_cost.get() + cost);
+                last.text.borrow_mut().invalidate();
+            }
+            extends
+        });
+        if extended {
+            return;
+        }
+        let total_cost = Rc::new(Cell::new(cost));
+        let (total, note) = (total_cost.clone(), usage.note.clone());
+        let build = move || theme().fg(ThemeColor::Dim, &format_cache_warming_usage(total.get(), note.as_deref()));
+        let text: ComponentRef = component(ThemedText::new(build, 1, 0));
         self.add_spacer();
-        self.add_text(move || theme().fg(ThemeColor::Dim, &text), 1, 0);
+        self.add_to_chat(text.clone());
+        let notice = CacheWarmingNotice { text, total_cost, note: usage.note.clone() };
+        self.state.borrow_mut().cache_warming_notice = Some(notice);
     }
 
     /// Billing of a compaction or branch summary, derived from the stored usage.
     pub(super) fn add_summary_cost_notice(&self, compaction: bool, usage: &Usage) {
-        if !self.settings().show_cache_miss_notices() {
+        if !self.settings().notices().shown(Notice::CompactionCosts) {
             return;
         }
         let tokens = usage.input + usage.output + usage.cache_read + usage.cache_write;
@@ -460,8 +492,8 @@ impl InteractiveMode {
             let mut state = self.state.borrow_mut();
             state.compaction_queue.clear();
             state.streaming_component = None;
-            state.streaming_message = None;
             state.pending_tools.clear();
+            state.pending_bash_components.clear();
             state.last_status = None;
         }
         self.render_initial_messages();
@@ -477,7 +509,7 @@ impl InteractiveMode {
         if let Some(header) = header {
             header.borrow_mut().set_expanded(expanded);
         }
-        for container in [&self.ui.loaded_resources, &self.ui.chat] {
+        for container in [&self.ui.loaded_resources, &self.ui.chat, &self.ui.pending] {
             let children = container.borrow().children.clone();
             for child in &children {
                 set_component_expanded(child, expanded);

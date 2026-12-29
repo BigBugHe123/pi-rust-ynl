@@ -12,7 +12,8 @@ use super::tools::{ActiveSelection, ToolInfo, ToolSource, default_tool_names, pr
 use super::{AgentSession, lock};
 use crate::settings::tools::apply_tool_modifiers;
 use crate::system_prompt::{
-    BuildSystemPromptOptions, build_system_prompt_sections, diff_system_prompt_sections, render_system_prompt,
+    BuildSystemPromptOptions, SystemPromptModel, THINKING_MODE_SECTION, build_system_prompt_sections,
+    diff_system_prompt_sections, render_system_prompt, thinking_mode_instructions,
 };
 
 impl AgentSession {
@@ -133,17 +134,7 @@ impl AgentSession {
     /// applied. Extension tools the branch never added or removed were registered after it recorded
     /// its loadout, so they are activated like newly registered tools.
     pub(crate) fn restore_tools_from_transcript(&self, modifiers: &[String]) {
-        // Every system message on the branch, including those before a compaction.
-        let systems: Vec<Message> = {
-            let session = self.session_manager();
-            let branch = session.get_branch(None);
-            branch
-                .into_iter()
-                .filter_map(|entry| entry.message())
-                .filter(|message| message.role() == "system")
-                .cloned()
-                .collect()
-        };
+        let systems = branch_system_messages(&self.session_manager());
         if systems.is_empty() {
             let mut tools = lock(&self.tools);
             tools.pending.clear();
@@ -194,7 +185,17 @@ impl AgentSession {
         tools.apply_to_prompt(&mut options);
         drop(tools);
         options.context_exposure = self.settings().context_exposure();
+        options.model = Some(self.prompt_model());
+        options.sections.retain(|(name, _)| name != THINKING_MODE_SECTION);
+        if let Some(instructions) = thinking_mode_instructions(self.thinking_level()) {
+            options.sections.push((THINKING_MODE_SECTION.into(), instructions.into()));
+        }
         options
+    }
+
+    /// The model section's identity: always the model the next request goes to.
+    fn prompt_model(&self) -> SystemPromptModel {
+        self.with_state(|state| SystemPromptModel::from(&state.model))
     }
 
     /// The current system prompt text, including changes not yet sent to the model.
@@ -226,12 +227,15 @@ impl AgentSession {
             tools.apply_to_prompt(&mut options);
             tools.registry.active_tools().iter().map(|tool| tool.declaration()).collect()
         };
+        // The model may have changed since the options were built (set_model, cycle_model, extensions).
+        options.model = Some(self.prompt_model());
         self.sync_agent_tools();
         let current = current_system_message(messages);
+        let tools = current.as_ref().and_then(|system| system.tools_added.as_deref()).unwrap_or_default();
+        let (added, removed) = tool_state_changes(tools, &declared);
         let previous = current.and_then(|system| system.sections).unwrap_or_default();
         let wanted = build_system_prompt_sections(&options).unwrap_or_default();
         let sections = diff_system_prompt_sections(&previous, &wanted);
-        let (added, removed) = tool_state_changes(&current_tools(messages), &declared);
         if sections.is_none() && added.is_empty() && removed.is_empty() {
             return None;
         }
@@ -242,5 +246,38 @@ impl AgentSession {
             tools_removed: (!removed.is_empty()).then_some(removed),
             timestamp: pi_ai::now_ms(),
         })
+    }
+}
+
+fn branch_system_messages(session: &crate::session::SessionManager) -> Vec<Message> {
+    session
+        .get_branch(None)
+        .into_iter()
+        .filter(|entry| entry.is_message_role("system"))
+        .filter_map(|entry| entry.message())
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::SessionManager;
+    use serde_json::json;
+
+    #[test]
+    fn tool_restore_scan_leaves_loaded_results_cold() {
+        let entries = [
+            json!({"type":"session","version":3,"id":"s","timestamp":"t","cwd":"."}),
+            json!({"type":"message","id":"tool","parentId":null,"timestamp":"t","message":{"role":"toolResult","toolCallId":"t","toolName":"read","isError":false,"timestamp":1,"content":[{"type":"text","text":"x".repeat(8192)}]}}),
+            json!({"type":"message","id":"unknown","parentId":"tool","message":{"role":"extension","toolsAdded":[]}}),
+            json!({"type":"custom","id":"other","parentId":"unknown","message":{"role":"system"}}),
+            json!({"type":"message","id":"system","parentId":"other","message":{"role":"system","content":"accepted","timestamp":1}}),
+        ].into_iter().map(|row| row.as_object().unwrap().clone()).collect();
+        let manager = SessionManager::in_memory_with(std::path::Path::new("."), Default::default(), entries).unwrap();
+        let cold = manager.get_entry("tool").unwrap();
+        assert!(cold.metadata_view().is_none());
+        assert_eq!(branch_system_messages(&manager), [manager.get_entry("system").unwrap().message().unwrap().clone()]);
+        assert!(cold.metadata_view().is_none(), "tool restore materialized an unrelated result");
     }
 }

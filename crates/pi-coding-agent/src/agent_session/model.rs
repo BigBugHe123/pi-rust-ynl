@@ -18,6 +18,22 @@ fn model_select_event(model: &Model, previous: Option<&Model>, source: &str) -> 
     Some(serde_json::json!({"type": "model_select", "model": model, "previousModel": previous, "source": source}))
 }
 
+/// Index of the model to cycle to, or `None` when there is nothing to switch to. When the
+/// current model is not in the list, forward picks the first entry and backward the last, so a
+/// one-entry list still selects its only model (upstream `getNextCycleIndex`).
+fn next_cycle_index(current_index: Option<usize>, len: usize, backward: bool) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let Some(index) = current_index else {
+        return Some(if backward { len - 1 } else { 0 });
+    };
+    if len == 1 {
+        return None;
+    }
+    Some(if backward { (index + len - 1) % len } else { (index + 1) % len })
+}
+
 /// Result of [`AgentSession::cycle_model`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelCycleResult {
@@ -39,14 +55,17 @@ impl AgentSession {
         if current.provider != info.provider || self.session_id() != info.pi_session {
             return false;
         }
-        let Some(model) = self.model_runtime().get_model(&current.provider, &current.id) else {
+        let Some(mut model) = self.model_runtime().get_model(&current.provider, &current.id) else {
             return false;
         };
-        let remote = info
-            .selectors
-            .iter()
-            .find(|selector| selector.category == "thought_level")
-            .and_then(|selector| selector.current.as_deref());
+        let thought = info.selectors.iter().find(|selector| selector.category == "thought_level");
+        // Returning to the default alias keeps the live agent's model, not necessarily its startup model.
+        if current.id == pi_ai::providers::acp::DEFAULT_MODEL {
+            model.thinking_level_map =
+                thought.and_then(|s| crate::acp_client::register::thinking_level_map(&s.choices));
+            model.reasoning = model.thinking_level_map.is_some();
+        }
+        let remote = thought.and_then(|selector| selector.current.as_deref());
         let level: Option<ThinkingLevel> = model.thinking_level_map.as_ref().and_then(|map| {
             map.iter().find_map(|(level, value)| match value.as_deref() {
                 Some(value) if Some(value) == remote => level.parse().ok(),
@@ -101,8 +120,10 @@ impl AgentSession {
     /// `defaultThinkingLevel` setting, or the current level. `persist` saves the default model.
     pub async fn set_model(&self, model: Model, persist: bool) -> anyhow::Result<()> {
         let runtime = self.model_runtime();
+        // Refresh catalog selections without replacing caller-supplied model overrides.
+        let from_registry = runtime.get_model(&model.provider, &model.id).as_ref() == Some(&model);
         runtime.rebuild_registry();
-        let model = runtime.get_model(&model.provider, &model.id).unwrap_or(model);
+        let model = if from_registry { runtime.get_model(&model.provider, &model.id).unwrap_or(model) } else { model };
         if !runtime.check_auth(&model.provider).await {
             anyhow::bail!("No API key for {}/{}", model.provider, model.id);
         }
@@ -172,10 +193,10 @@ impl AgentSession {
     pub(crate) fn apply_cycle_target(&self, target: ModelCycleResult, persist: bool) -> ModelCycleResult {
         let current = self.model();
         self.apply_model(target.model.clone(), target.thinking_level, persist);
-        if let Some(event) = model_select_event(&target.model, current.as_ref(), "cycle") {
-            if let Some(runner) = self.extension_runner() {
-                runner.emit_detached(event);
-            }
+        if let Some(event) = model_select_event(&target.model, current.as_ref(), "cycle")
+            && let Some(runner) = self.extension_runner()
+        {
+            runner.emit_detached(event);
         }
         ModelCycleResult { model: target.model, thinking_level: self.thinking_level(), is_scoped: target.is_scoped }
     }
@@ -197,16 +218,11 @@ impl AgentSession {
         } else {
             available.into_iter().map(|model| ScopedModel { model, thinking_level: None }).collect()
         };
-        if candidates.len() <= 1 {
-            return None;
-        }
         let current = self.model();
         let index = current
             .as_ref()
-            .and_then(|current| candidates.iter().position(|entry| models_are_equal(&entry.model, current)))
-            .unwrap_or(0);
-        let len = candidates.len();
-        let next = if backward { (index + len - 1) % len } else { (index + 1) % len };
+            .and_then(|current| candidates.iter().position(|entry| models_are_equal(&entry.model, current)));
+        let next = next_cycle_index(index, candidates.len(), backward)?;
         Some((candidates[next].clone(), is_scoped))
     }
 
@@ -282,10 +298,7 @@ impl AgentSession {
         if !self.supports_thinking() {
             return None;
         }
-        let levels = self.available_thinking_levels();
-        let current = self.thinking_level();
-        let index = levels.iter().position(|level| *level == current).map_or(0, |index| index + 1);
-        let next = levels[index % levels.len()];
+        let next = next_cycle_level(&self.available_thinking_levels(), self.thinking_level());
         self.set_thinking_level(next, persist);
         Some(next)
     }
@@ -312,4 +325,12 @@ impl AgentSession {
     pub(crate) fn sync_queue_modes(&self) {
         self.agent.set_queue_modes(self.settings().steering_mode(), self.settings().follow_up_mode());
     }
+}
+
+/// The effort level after `current` in `levels`. Cycling skips the modes, which the thinking
+/// selector offers; from a mode it starts over at the first effort.
+pub(crate) fn next_cycle_level(levels: &[ThinkingLevel], current: ThinkingLevel) -> ThinkingLevel {
+    let efforts: Vec<ThinkingLevel> = levels.iter().copied().filter(|level| !level.is_mode()).collect();
+    let index = efforts.iter().position(|level| *level == current).map_or(0, |index| index + 1);
+    efforts.get(index % efforts.len().max(1)).copied().unwrap_or(ThinkingLevel::Off)
 }

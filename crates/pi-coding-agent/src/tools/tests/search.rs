@@ -64,6 +64,32 @@ async fn grep_glob_context_limit_and_single_file() {
     assert!(run("grep", dir.path(), json!({ "pattern": "(" })).await.is_err());
 }
 
+#[tokio::test]
+async fn grep_resolves_folder_globs_relative_to_path() {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "repo/migrations/main/a.js", "hello\n");
+    write(dir.path(), "repo/nested/migrations/main/b.js", "hello\n");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(dir.path().join("repo"), dir.path().join("link")).unwrap();
+    let paths: &[&str] = if cfg!(unix) { &["repo", "link"] } else { &["repo"] };
+    let (top, nested) = ("migrations/main/a.js:1: hello", "nested/migrations/main/b.js:1: hello");
+    let both = format!("{top}\n{nested}");
+    for path in paths {
+        for (glob, expected) in [
+            ("migrations/main/*.js", top),
+            ("**/migrations/main/*.js", &both),
+            ("./migrations/main/*.js", top),
+            ("!./migrations/**", nested),
+        ] {
+            let args = json!({ "pattern": "hello", "path": path, "glob": glob });
+            assert_eq!(text(&run("grep", dir.path(), args).await.unwrap()), expected, "{path} {glob}");
+        }
+    }
+    let args = json!({ "pattern": "hello", "path": "repo/migrations/main/a.js", "glob": "*.ts" });
+    let out = text(&run("grep", dir.path(), args).await.unwrap());
+    assert_eq!(out, "a.js:1: hello", "explicit file paths bypass the glob");
+}
+
 // Upstream #11398: a lone CR shifted every later context line by one.
 #[tokio::test]
 async fn grep_context_lines_stay_aligned_when_a_file_has_a_lone_cr() {
@@ -96,6 +122,111 @@ async fn find_glob_respects_gitignore() {
     assert_eq!(out, "No files found matching pattern");
 }
 
+/// Upstream #12066: a project in `.../src/app` with `src`, `lib`, `test`, and `pkg/src` sources.
+fn ancestor_glob_project(root: &Path) {
+    for rel in ["src/a.ts", "lib/b.ts", "test/c.ts", "pkg/src/d.ts"] {
+        write(root, rel, "");
+    }
+}
+
+async fn find_sorted(search_path: &Path, pattern: &str) -> Vec<String> {
+    let out = text(&run("find", search_path, json!({ "pattern": pattern })).await.unwrap());
+    if out == "No files found matching pattern" {
+        return Vec::new();
+    }
+    let mut results: Vec<String> = out.split('\n').map(str::to_string).collect();
+    results.sort();
+    results
+}
+
+// Upstream #12066: path patterns matched through folders above the search path.
+#[tokio::test]
+async fn find_path_patterns_do_not_match_through_an_ancestor_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("src/app");
+    ancestor_glob_project(&project);
+    assert_eq!(find_sorted(&project, "src/**/*.ts").await, ["src/a.ts"]);
+    assert!(find_sorted(&project, "app/**/*.ts").await.is_empty());
+}
+
+#[tokio::test]
+async fn find_anchors_path_patterns_at_the_search_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("src/app");
+    ancestor_glob_project(&project);
+    assert_eq!(find_sorted(&project, "src/*.ts").await, ["src/a.ts"]);
+    assert_eq!(find_sorted(&project, "./src/*.ts").await, ["src/a.ts"]);
+    assert_eq!(find_sorted(&project, "pkg/src/*.ts").await, ["pkg/src/d.ts"]);
+    assert_eq!(find_sorted(&project, "**/src/*.ts").await, ["pkg/src/d.ts", "src/a.ts"]);
+    assert_eq!(find_sorted(&project, "**/src/**/*.ts").await, ["pkg/src/d.ts", "src/a.ts"]);
+    // Basename and absolute patterns are unchanged.
+    assert_eq!(find_sorted(&project, "*.ts").await, ["lib/b.ts", "pkg/src/d.ts", "src/a.ts", "test/c.ts"]);
+    let absolute = format!("{}/lib/*.ts", project.display().to_string().replace('\\', "/"));
+    assert_eq!(find_sorted(&project, &absolute).await, ["lib/b.ts"]);
+}
+
+#[tokio::test]
+async fn find_matches_globs_with_path_separators_and_escapes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for rel in ["some/parent/child/file.ext", "some/parent/child/test.spec.ts", "src/foo/bar/example.spec.ts"] {
+        write(root, rel, "");
+    }
+    write(root, "src/direct.spec.ts", "");
+    write(root, "src/a&b (1).ts", "");
+    write(root, "package.json", "");
+    write(root, "src/b.json", "");
+    let both = ["src/direct.spec.ts", "src/foo/bar/example.spec.ts"];
+    assert_eq!(find_sorted(root, "src/**/*.spec.ts").await, both);
+    assert_eq!(find_sorted(root, "src/*.spec.ts").await, ["src/direct.spec.ts"]);
+    let child = ["some/parent/child/file.ext", "some/parent/child/test.spec.ts"];
+    assert_eq!(find_sorted(root, "some/parent/child/**").await, child, "not the directory itself");
+    let nested = ["some/parent/child/test.spec.ts", "src/foo/bar/example.spec.ts"];
+    assert_eq!(find_sorted(root, "{src,some}/**/[et]*.spec.ts").await, nested);
+    assert_eq!(find_sorted(root, "src/[!x]&b (1).ts").await, ["src/a&b (1).ts"]);
+    // Stripping `./` leaves a filename glob that matches at any depth.
+    assert_eq!(find_sorted(root, "./*.json").await, ["package.json", "src/b.json"]);
+    if cfg!(windows) {
+        assert_eq!(find_sorted(root, r"src\**\*.spec.ts").await, both);
+        assert_eq!(find_sorted(root, r".\src\*.spec.ts").await, ["src/direct.spec.ts"]);
+        assert_eq!(find_sorted(root, r"**\parent\child\*").await, child);
+    } else {
+        write(root, "src/*.ts", "");
+        assert_eq!(find_sorted(root, r"src/\*.ts").await, ["src/*.ts"]);
+    }
+}
+
+#[tokio::test]
+async fn find_treats_glob_characters_in_the_search_path_literally() {
+    // `*` and `?` are not allowed in Windows file names.
+    let name = if cfg!(windows) { "w[1]{x,y}" } else { "w*?[1]{x,y}" };
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join(name).join("src");
+    ancestor_glob_project(&project);
+    assert_eq!(find_sorted(&project, "src/*.ts").await, ["src/a.ts"]);
+}
+
+#[tokio::test]
+async fn find_keeps_smart_case_when_the_search_path_has_upper_case_letters() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("Upper");
+    write(&project, "src/A.ts", "");
+    write(&project, "src/b.ts", "");
+    assert_eq!(find_sorted(&project, "src/a.ts").await, ["src/A.ts"]);
+    assert!(find_sorted(&project, "src/B.ts").await.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn find_path_patterns_work_through_a_symlinked_search_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let project = dir.path().join("src/app");
+    ancestor_glob_project(&project);
+    let link = dir.path().join("src/link");
+    std::os::unix::fs::symlink(&project, &link).unwrap();
+    assert_eq!(find_sorted(&link, "src/**/*.ts").await, ["src/a.ts"]);
+}
+
 #[tokio::test]
 async fn find_limit_and_missing_path() {
     let dir = fixture();
@@ -105,6 +236,31 @@ async fn find_limit_and_missing_path() {
     assert_eq!(result.details.unwrap()["resultLimitReached"], 2);
     let err = run("find", dir.path(), json!({ "pattern": "*", "path": "missing" })).await.unwrap_err();
     assert!(err.to_string().starts_with("Path not found: "));
+}
+
+#[tokio::test]
+async fn find_and_ls_show_limit_notices_only_for_truncated_results() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        write(dir.path(), name, "");
+    }
+    for tool in ["find", "ls"] {
+        let args = |limit: f64| json!({ "pattern": "*.txt", "limit": limit });
+        let exact = run(tool, dir.path(), args(3.0)).await.unwrap();
+        assert_eq!((text(&exact).as_str(), exact.details), ("a.txt\nb.txt\nc.txt", None), "{tool}");
+        for limit in [0.0, -5.0, 0.5, 1.9] {
+            let result = run(tool, dir.path(), args(limit)).await.unwrap();
+            let (notice, details) = match tool {
+                "find" => (
+                    "[1 results limit reached. Use limit=2 for more, or refine pattern]",
+                    json!({ "resultLimitReached": 1 }),
+                ),
+                _ => ("[1 entries limit reached. Use limit=2 for more]", json!({ "entryLimitReached": 1 })),
+            };
+            assert_eq!(text(&result), format!("a.txt\n\n{notice}"), "{tool} {limit}");
+            assert_eq!(result.details, Some(details));
+        }
+    }
 }
 
 #[tokio::test]

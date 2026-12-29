@@ -6,11 +6,11 @@ use std::time::Duration;
 
 use pi_tui::{Spacer, Text, component};
 
-use super::components::ExpandableText;
 use super::components::pi_logo::{pi_logo_lines, pi_wordmark, supports_pi_logo};
+use super::components::{ExpandableText, ThemedText};
 use super::mode::InteractiveMode;
 use crate::interactive_components::{DynamicBorder, key_hint, key_text, raw_key_hint};
-use crate::platform::changelog::condensed_changelog_notice;
+use crate::platform::changelog::{ExtensionChangelogUpdate, condensed_changelog_notice, extension_changelog_updates};
 use crate::settings::QuietStartup;
 use crate::settings::schema::{FullscreenExitOutput, TuiMode};
 use crate::theme::{ThemeColor, load_resource_themes, set_registered_themes, theme};
@@ -39,8 +39,11 @@ impl InteractiveMode {
         if self.state.borrow().initialized {
             return;
         }
+        // Changelogs show only new entries, and not for resumed sessions.
         let changelog = self.options.borrow_mut().changelog_markdown.take();
         self.state.borrow_mut().changelog_markdown = changelog;
+        let extension_updates = self.extension_changelog_updates();
+        self.state.borrow_mut().extension_changelog_updates = extension_updates;
         self.print_model_scope();
         self.render_widgets();
         self.mount_layout();
@@ -50,7 +53,9 @@ impl InteractiveMode {
         }
         let tui = self.tui();
         tui.set_focus(Some(self.selector.editor()));
-        tui.start();
+        if !std::mem::take(&mut self.state.borrow_mut().startup_editor_active) {
+            tui.start();
+        }
         self.state.borrow_mut().initialized = true;
         self.report_program_status();
         pi_tui::components::image::set_image_transcoder(Some(std::sync::Arc::new(|data: &str, mime: &str| {
@@ -63,6 +68,7 @@ impl InteractiveMode {
             self.pump_until(wait, Duration::from_millis(500)).await;
         }
         self.build_header();
+        self.show_fullscreen_model_scope();
         self.show_managed_tool_warnings();
         self.setup_key_handlers();
         self.setup_autocomplete_provider();
@@ -119,10 +125,10 @@ impl InteractiveMode {
         }
     }
 
-    fn print_model_scope(&self) {
+    fn model_scope_notice(&self) -> Option<String> {
         let scoped = self.session().scoped_models();
-        if scoped.is_empty() || !self.should_show_startup_details() || !self.uses_process_terminal {
-            return;
+        if scoped.is_empty() || !self.should_show_startup_details() {
+            return None;
         }
         let list: Vec<String> = scoped
             .iter()
@@ -138,13 +144,41 @@ impl InteractiveMode {
             let text = crate::interactive_components::format_key_display_text(&keys.join("/"));
             theme().fg(ThemeColor::Muted, &format!(" ({text} to cycle)"))
         };
-        println!("{}", theme().fg(ThemeColor::Dim, &format!("Model scope: {}{hint}", list.join(", "))));
+        Some(theme().fg(ThemeColor::Dim, &format!("Model scope: {}{hint}", list.join(", "))))
+    }
+
+    // In fullscreen, printing before entering the alternate screen leaves the notice in the shell.
+    fn print_model_scope(&self) {
+        if self.tui().is_viewport() || !self.uses_process_terminal {
+            return;
+        }
+        let Some(scope) = self.model_scope_notice() else { return };
+        if self.state.borrow().startup_editor_active {
+            self.add_to_chat(component(Text::new(&scope, 0, 0)));
+        } else {
+            println!("{scope}");
+        }
+    }
+
+    fn show_fullscreen_model_scope(&self) {
+        if !self.tui().is_viewport() || self.model_scope_notice().is_none() {
+            return;
+        }
+        let weak = self.weak.clone();
+        let build = move || weak.upgrade().and_then(|mode| mode.model_scope_notice()).unwrap_or_default();
+        let mut header = self.ui.header.borrow_mut();
+        header.add_child(component(ThemedText::new(build, 1, 0)));
+        header.add_child(component(Spacer::new(1)));
     }
 
     fn build_header(&self) {
         let mut header = self.ui.header.borrow_mut();
         if !self.should_show_startup_header() {
-            header.add_child(component(Text::new("", 0, 0)));
+            // Still the built-in header, so extensions can replace it with `setHeader`.
+            let empty = Rc::new(std::cell::RefCell::new(ExpandableText::new(String::new, String::new, false, 0, 0)));
+            header.add_child(empty.clone());
+            drop(header);
+            self.state.borrow_mut().header = Some(empty);
             return;
         }
         let show_details = self.should_show_startup_details();
@@ -199,33 +233,70 @@ impl InteractiveMode {
         self.state.borrow_mut().header = Some(header_text);
     }
 
-    /// The changelog notice above the first message, once.
+    /// Extension packages updated since the last launch (upstream `getExtensionChangelogUpdates`).
+    fn extension_changelog_updates(&self) -> Vec<ExtensionChangelogUpdate> {
+        let session = self.session();
+        let has_messages = session.with_state(|state| !state.messages.is_empty());
+        let resources = session.services().resources().resources().clone();
+        let extensions = resources.extensions.iter().map(|extension| &extension.source_info);
+        extension_changelog_updates(extensions, has_messages, &self.settings())
+    }
+
+    /// The changelog notices above the first message, once: pi's "What's New" and the
+    /// "Extension Updates" of extension packages.
     pub(super) fn show_startup_notices(&self) {
-        let markdown = {
+        let (markdown, extension_updates) = {
             let mut state = self.state.borrow_mut();
             if std::mem::replace(&mut state.startup_notices_shown, true) {
                 return;
             }
-            state.changelog_markdown.clone()
+            (state.changelog_markdown.clone(), state.extension_changelog_updates.clone())
         };
-        let Some(markdown) = markdown else { return };
+        if markdown.is_none() && extension_updates.is_empty() {
+            return;
+        }
         if !self.ui.chat.borrow().children.is_empty() {
             self.add_spacer();
         }
         self.add_to_chat(component(DynamicBorder::new()));
-        if self.settings().collapse_changelog() {
-            let notice =
-                condensed_changelog_notice(&markdown, VERSION).replace("/changelog", &theme().bold("/changelog"));
-            self.add_to_chat(component(Text::new(&notice, 1, 0)));
-        } else {
-            self.add_text(|| theme().bold(&theme().fg(ThemeColor::Accent, "What's New")), 1, 0);
-            self.add_spacer();
-            let options = self.render_options();
-            let view = pi_tui::Markdown::new(markdown.trim(), 1, 0, options.markdown_theme, None, Default::default());
-            self.add_to_chat(component(view));
-            self.add_spacer();
+        let collapse = self.settings().collapse_changelog();
+        if let Some(markdown) = &markdown {
+            if collapse {
+                let notice =
+                    condensed_changelog_notice(markdown, VERSION).replace("/changelog", &theme().bold("/changelog"));
+                self.add_to_chat(component(Text::new(&notice, 1, 0)));
+            } else {
+                self.add_text(|| theme().bold(&theme().fg(ThemeColor::Accent, "What's New")), 1, 0);
+                self.add_spacer();
+                self.add_startup_markdown(markdown.trim());
+                self.add_spacer();
+            }
+        }
+        if !extension_updates.is_empty() {
+            if markdown.is_some() {
+                self.add_spacer();
+            }
+            if collapse {
+                let condensed: Vec<String> = extension_updates
+                    .iter()
+                    .map(|update| format!("Updated {} to v{}.", update.name, update.version))
+                    .collect();
+                self.add_to_chat(component(Text::new(&condensed.join("\n"), 1, 0)));
+            } else {
+                self.add_text(|| theme().bold(&theme().fg(ThemeColor::Accent, "Extension Updates")), 1, 0);
+                self.add_spacer();
+                let markdown: Vec<&str> = extension_updates.iter().map(|update| update.markdown.as_str()).collect();
+                self.add_startup_markdown(&markdown.join("\n\n"));
+                self.add_spacer();
+            }
         }
         self.add_to_chat(component(DynamicBorder::new()));
+    }
+
+    fn add_startup_markdown(&self, markdown: &str) {
+        let options = self.render_options();
+        let view = pi_tui::Markdown::new(markdown, 1, 0, options.markdown_theme, None, Default::default());
+        self.add_to_chat(component(view));
     }
 
     /// Startup diagnostics, models.json errors, model fallback, and crash notices.
@@ -354,11 +425,13 @@ impl InteractiveMode {
             mode.terminal.borrow_mut().drain_input(Duration::from_millis(1000), Duration::from_millis(50));
             mode.stop(None);
             mode.dispose_runtime_bounded().await;
-            if mode.uses_process_terminal
+            let next = mode.extensions_state().shutdown_next.take();
+            if let Some(next) = next {
+                crate::platform::process::set_next(next);
+            } else if mode.uses_process_terminal
                 && let Some(command) = super::util::resume_command(&mode.session(), &mode.agent_dir)
             {
-                let label = theme().fg(ThemeColor::Dim, "To resume this session:");
-                println!("{label} {command}");
+                print!("{}", super::util::resume_hint(&command));
             }
             mode.state.borrow_mut().exit = true;
             mode.bridge.waker().wake();
@@ -381,6 +454,9 @@ impl InteractiveMode {
         self.bridge.unsubscribe();
         if !std::mem::replace(&mut self.state.borrow_mut().initialized, false) {
             return;
+        }
+        if !self.is_ready() && exit_output.is_none() {
+            return super::startup_editor::stop_startup(&self.tui());
         }
         let exit_output = exit_output.unwrap_or_else(|| self.settings().fullscreen_exit_output());
         let fullscreen = self.tui().is_viewport();

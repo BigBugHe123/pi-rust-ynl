@@ -128,6 +128,11 @@ pub(crate) fn sync(runner: &ExtensionRunner, op: &str, args: &Args) -> Result<Ho
             });
             Value::Null
         }
+        "prefetch" => {
+            let files: Vec<std::path::PathBuf> = serde_json::from_value(args.json(0)).map_err(error)?;
+            runner.js().prefetch_modules(files);
+            Value::Null
+        }
         "timing" => {
             crate::diagnostics::time_in(&args.str(0)?, crate::diagnostics::timings::EXTENSIONS);
             Value::Null
@@ -184,11 +189,24 @@ pub(crate) fn sync(runner: &ExtensionRunner, op: &str, args: &Args) -> Result<Ho
                 _ => crate::platform::shell::shell_config(None),
             };
             let config = config.map_err(error)?;
-            json!({"shell": config.shell, "args": config.args})
+            let mut value = json!({"shell": config.shell, "args": config.args});
+            if let Some(transport) = config.command_transport.name() {
+                value["commandTransport"] = json!(transport);
+            }
+            value
         }
         "tools.builtinInfo" => builtin_info(runner, &args.str(0)?)?,
         "ai.catalog" => catalog(&args.str(0)?, args),
         "ai.credentialEnvVars" => json!(pi_ai::env::credential_env_vars()),
+        "ai.requestThinkingLevel" => {
+            let level = args.str(1)?;
+            match (serde_json::from_value::<pi_ai::Model>(args.json(0)), level.parse::<pi_ai::ThinkingLevel>()) {
+                (Ok(model), Ok(parsed)) => {
+                    json!(pi_ai::simple_options::request_thinking_level(&model, parsed).as_str())
+                }
+                _ => json!(level),
+            }
+        }
         "ai.hasApi" => {
             let api = args.str(0)?;
             json!(pi_ai::api_provider(&api).is_some() || runner.has_js_api(&api))
@@ -224,28 +242,44 @@ pub(crate) fn sync(runner: &ExtensionRunner, op: &str, args: &Args) -> Result<Ho
             Ok(()) => Value::Null,
             Err(message) => json!(message),
         },
-        "mcp.check" => {
-            let (path, name) = (args.str(0)?, args.str(1)?);
-            match pi_mcp::config::validate_mcp_server_config(&name, &args.json(2)) {
-                Err(failure) => json!(format!("Invalid MCP server registered by extension \"{path}\": {failure}")),
-                Ok(_) => match runner.mcp.get(&name) {
-                    Some(server) if server.extension_path != path => json!(format!(
-                        "MCP server \"{name}\" is already registered by extension \"{}\"",
-                        server.extension_path
-                    )),
-                    _ => Value::Null,
-                },
-            }
-        }
+        "mcp.check" => match runner.mcp.check(&args.str(0)?, &args.str(1)?, &args.json(2)) {
+            Ok(_) => Value::Null,
+            Err(message) => json!(message),
+        },
         "mcp.unregister" => {
             runner.mcp.unregister(&args.str(0)?, &args.str(1)?);
             Value::Null
         }
         "mcp.list" => runner.mcp_servers_json(),
+        "namespaces.declare" => {
+            let namespace: pi_agent::ToolNamespace = serde_json::from_value(args.json(0)).map_err(error)?;
+            json!(runner.pending_namespaces.declare(namespace))
+        }
+        "namespaces.settle" => {
+            runner.pending_namespaces.settle(args.u64(0), args.opt_str(1));
+            Value::Null
+        }
         "stream.event" => {
-            let sender = lock(&runner.sinks).get(&args.u64(0)).cloned();
-            if let (Some(sender), Some(event)) = (sender, super::convert::event_from_json(&args.json(1))) {
-                sender.push(event);
+            if let Some(sink) = lock(&runner.sinks).get_mut(&args.u64(0)) {
+                sink.push(&args.json(1));
+            }
+            Value::Null
+        }
+        "stream.deltas" => {
+            if let (Some(sink), Some(batch)) =
+                (lock(&runner.sinks).get_mut(&args.u64(0)), args.json_ref(1).and_then(Value::as_array))
+            {
+                sink.push_deltas(batch, args.json_ref(2));
+            }
+            Value::Null
+        }
+        "stream.delta" => {
+            let text = |index| args.json_ref(index).and_then(Value::as_str);
+            let index = args.json_ref(2).and_then(Value::as_u64).and_then(|index| usize::try_from(index).ok());
+            if let (Some(kind), Some(index), Some(delta)) = (text(1), index, text(3))
+                && let Some(sink) = lock(&runner.sinks).get_mut(&args.u64(0))
+            {
+                sink.push_delta(kind, index, delta, args.json_ref(4), args.json_ref(5));
             }
             Value::Null
         }

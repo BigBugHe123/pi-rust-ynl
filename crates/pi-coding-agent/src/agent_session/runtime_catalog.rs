@@ -20,7 +20,10 @@ use crate::catalog::{
     CatalogConfig, CatalogRefresher, DynamicCatalog, MODEL_REFRESH_TIMEOUT, ModelsStore, RefreshOptions, RefreshResult,
     ResolverCredentials, build_registry, builtin_catalogs, refresh_with_timeout,
 };
-use crate::llama::{LLAMA_PROVIDER_ID, LlamaCatalogSync, LlamaProvider, check_llama_auth, resolve_llama_auth};
+use crate::llama::{
+    ENV_LLAMA_BASE_URL, LLAMA_PROVIDER_ID, LlamaCatalogSync, LlamaProvider, check_llama_auth, login_llama,
+    resolve_llama_auth,
+};
 
 mod cached_store;
 
@@ -81,6 +84,19 @@ impl ProviderAuth for LlamaAuth {
 
     async fn resolve(&self, stored: Option<&Credential>) -> Result<Option<ResolvedAuth>, String> {
         resolve_llama_auth(api_key(stored), &process_env)
+    }
+
+    fn has_login(&self) -> bool {
+        true
+    }
+
+    async fn login(
+        &self,
+        interaction: &dyn AuthInteraction,
+        cancel: CancellationToken,
+    ) -> AuthResult<ApiKeyCredential> {
+        let env_url = process_env(ENV_LLAMA_BASE_URL);
+        login_llama(interaction, env_url.as_deref(), None, &cancel).await
     }
 }
 
@@ -252,6 +268,13 @@ impl ModelRuntime {
     }
 
     pub async fn refresh_catalogs_with(&self, options: RefreshOptions) -> RefreshResult {
+        let result = self.refresh_catalog_sources(options).await;
+        self.rebuild_registry();
+        self.refresh_configured_providers().await;
+        result
+    }
+
+    async fn refresh_catalog_sources(&self, options: RefreshOptions) -> RefreshResult {
         let (refresher, catalogs) = {
             let state = read(&self.catalogs);
             (state.refresher.clone(), state.all())
@@ -264,8 +287,16 @@ impl ModelRuntime {
             self.refresh_extension_providers(&options, &mut result).await;
             self.refresh_native_providers(&options, &mut result).await;
         }
-        self.rebuild_registry();
-        self.refresh_configured_providers().await;
+        result
+    }
+
+    /// Queue all registrations from the extension bind before the first refresh takes its snapshot.
+    pub(crate) async fn bind_extension_models<T>(&self, bind: impl Future<Output = T>) -> T {
+        let result = {
+            let _batch = self.offline_refreshes.covered.lock().await;
+            bind.await
+        };
+        self.wait_for_offline_refreshes().await;
         result
     }
 
@@ -310,11 +341,13 @@ impl ModelRuntime {
     async fn refresh_offline(&self) {
         let cancel = CancellationToken::new();
         let options = RefreshOptions { allow_network: false, providers: None, force: false, cancel: cancel.clone() };
-        if tokio::time::timeout(MODEL_REFRESH_TIMEOUT, self.refresh_catalogs_with(options)).await.is_err() {
+        let deadline = tokio::time::Instant::now() + MODEL_REFRESH_TIMEOUT;
+        if tokio::time::timeout_at(deadline, self.refresh_catalog_sources(options)).await.is_err() {
             cancel.cancel();
-            self.rebuild_registry();
-            self.refresh_configured_providers().await;
         }
+        self.rebuild_registry();
+        // Keep completed checks without retrying a stalled provider outside the deadline.
+        self.refresh_configured_providers_until(Some(deadline)).await;
     }
 
     /// Refresh every catalog from the network with a time limit (`PI_OFFLINE` skips it), as

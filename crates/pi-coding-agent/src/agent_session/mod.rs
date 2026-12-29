@@ -2,6 +2,7 @@
 //! system prompt, queues, persistence, auto retry, compaction, tree navigation, and bash
 //! execution. Every mode (print, JSON, RPC, interactive) drives a session through this API.
 
+mod acp_tools;
 mod antigravity;
 pub mod auth;
 pub mod bash;
@@ -52,14 +53,18 @@ pub use self::bash::BashResult;
 pub(crate) use self::builtins::factory_definition;
 pub use self::builtins::{BUILTIN_EXTENSIONS, McpSessionOptions, NotifyFn, NotifyLevel};
 pub use self::cache::CacheWarmingDecider;
-pub use self::events::{AgentSessionEvent, CompactionReason, SummarizationSource, compaction_result_json};
+pub use self::events::{
+    AgentSessionEvent, CompactionReason, SdkEventMirror, SummarizationSource, compaction_result_json,
+};
 pub use self::extension_hooks::RequestHooksSlot;
 pub use self::file_checkpoints::{
     MAX_CHECKPOINT_FILE_BYTES, MAX_UNDO_PROMPTS, UndoCandidate, UndoReport, UndoSkip, Written,
 };
 pub use self::llama_api::LlamaProgressFn;
 pub use self::model::ModelCycleResult;
+pub(crate) use self::model::next_cycle_level;
 pub use self::model_runtime::{ModelRuntime, ModelRuntimeOptions};
+pub(crate) use self::prompt::AcpSteeringError;
 pub use self::prompt::{BranchPrompt, PromptDisposition, PromptOptions, StreamingBehavior};
 pub use self::run_limits::{RUN_LIMIT_EXIT_CODE, RunLimitKind, RunLimitStop, RunLimits};
 pub use self::runtime::{
@@ -85,13 +90,18 @@ use crate::system_prompt::BuildSystemPromptOptions;
 /// Receives session events; see [`AgentSession::subscribe`].
 pub type SessionListener = Arc<dyn Fn(&AgentSessionEvent<'_>) + Send + Sync>;
 
-fn idle_in(state: &RunState) -> bool {
-    !state.run_active
-        && !state.emitting_agent_settled
-        && state.pending_extension_prompts == 0
-        && state.manual_compaction.is_none()
-        && state.auto_compaction.is_none()
-        && state.branch_summary.is_none()
+impl RunState {
+    fn is_compacting(&self) -> bool {
+        self.manual_compaction.is_some() || self.auto_compaction.is_some() || self.branch_summary.is_some()
+    }
+
+    fn idle_for_extensions(&self) -> bool {
+        !self.run_active && !self.is_compacting()
+    }
+
+    fn idle_for_waiters(&self) -> bool {
+        self.idle_for_extensions() && !self.emitting_agent_settled && self.pending_extension_prompts == 0
+    }
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -101,12 +111,17 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Mutable run state shared by the prompt loop and the agent event listener.
 #[derive(Default)]
 pub(crate) struct RunState {
+    pub acp_context: Option<(String, f64)>,
     pub steering: Vec<String>,
     pub follow_up: Vec<String>,
+    /// Text of each queued message whose images added hints to it, with the text the queues show.
+    pub queued_image_hints: Vec<(String, String)>,
     pub pending_next_turn: Vec<Message>,
     pub pending_custom: Vec<Message>,
     pub pending_bash: Vec<Message>,
     pub run_active: bool,
+    /// Pending input and auth checks block tree navigation to preserve the prompt's context.
+    pub prompt_preflights: usize,
     /// `pi.sendUserMessage` prompts started in the background and not finished yet.
     pub pending_extension_prompts: usize,
     /// `agent_settled` handlers are running; prompts and turn-starting messages wait for them
@@ -140,6 +155,39 @@ pub(crate) struct RunState {
     pub compaction_cancelled_by_extension: bool,
     /// Timestamp and text of each user message an extension sent, so `/retry` can skip them.
     pub extension_prompts: Vec<(i64, String)>,
+    /// What the run's loop holds of the session projection; see [`ProjectionSync`].
+    pub projection_sync: Option<ProjectionSync>,
+}
+
+/// The session as it was when the run's loop last took its projection, and the length of the
+/// loop's transcript since. The loop appends each message it finalizes and the session persists
+/// the same message; while nothing else changes the session, the loop's transcript is the
+/// projection and need not be rebuilt and copied (upstream's projections hold the loop's own
+/// message objects, which costs a pass over references).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ProjectionSync {
+    pub generation: u64,
+    pub leaf: Option<String>,
+    pub entries: usize,
+    pub loop_len: usize,
+}
+
+impl ProjectionSync {
+    pub fn of(session: &SessionManager, loop_len: usize) -> Self {
+        Self {
+            generation: session.generation(),
+            leaf: session.leaf_id().map(str::to_string),
+            entries: session.entry_count(),
+            loop_len,
+        }
+    }
+
+    /// Once the session persisted, going from `before` to `after`, a message the loop appended:
+    /// still in sync if nothing else changed the session meanwhile.
+    pub fn appended(self, before: &Self, after: Self) -> Option<Self> {
+        let same = self.generation == before.generation && self.leaf == before.leaf && self.entries == before.entries;
+        same.then(|| Self { loop_len: self.loop_len + 1, ..after })
+    }
 }
 
 /// One conversation. Create it with [`create_agent_session`]; it is always held in an `Arc`.
@@ -153,7 +201,10 @@ pub struct AgentSession {
     idle: watch::Sender<bool>,
     pub(crate) tools: Mutex<tools::ToolState>,
     pub(crate) tool_authorizer: Mutex<Option<pi_agent::BeforeToolCallFn>>,
+    /// The SDK `agent.beforeToolCall` of a child session, before the extension `tool_call` handlers.
+    pub(crate) sdk_before_tool_call: Mutex<Option<pi_agent::BeforeToolCallFn>>,
     pub(crate) builtins: Mutex<builtins::BuiltinState>,
+    pub(crate) acp_permissions: crate::acp_client::permissions::SessionPermissions,
     /// The auth-wrapped stream function, shared by session and summarization requests.
     stream_fn: StreamFn,
     model_selected: AtomicBool,
@@ -166,6 +217,8 @@ pub struct AgentSession {
     run_limits: run_limits::RunLimitState,
     /// The extensions provider request hooks reach; shared with `stream_fn`.
     request_hooks: RequestHooksSlot,
+    /// The login of the latest request for each provider; shared with `stream_fn`.
+    request_logins: auth::RequestLogins,
     /// Files the edit and write tools changed, per prompt, for `/undo`.
     file_checkpoints: file_checkpoints::FileCheckpoints,
     /// The last [`Self::context_usage`] and what it depends on (pi-rust): native extensions read
@@ -259,21 +312,25 @@ impl AgentSession {
 
     /// Whether compaction or branch summarization is running.
     pub fn is_compacting(&self) -> bool {
-        let state = lock(&self.state);
-        state.manual_compaction.is_some() || state.auto_compaction.is_some() || state.branch_summary.is_some()
+        lock(&self.state).is_compacting()
+    }
+
+    /// Like upstream, extensions see the run as idle during `agent_settled`.
+    pub(crate) fn is_idle_for_extensions(&self) -> bool {
+        lock(&self.state).idle_for_extensions()
     }
 
     /// No agent run, `agent_settled` handler, extension prompt, compaction, branch summary, or
     /// retry is active. Unlike upstream, the `agent_settled` handlers count, so `abort()` returns
     /// after the run's last event.
     pub fn is_idle(&self) -> bool {
-        idle_in(&lock(&self.state))
+        lock(&self.state).idle_for_waiters()
     }
 
     /// Publish idleness, read under the state lock so that a stale value cannot win a race.
     pub(crate) fn notify_idle(&self) {
         let state = lock(&self.state);
-        self.idle.send_replace(idle_in(&state));
+        self.idle.send_replace(state.idle_for_waiters());
     }
 
     pub(crate) fn abort_epoch(&self) -> u64 {
@@ -387,6 +444,7 @@ impl AgentSession {
             self.agent.unsubscribe(id);
         }
         lock(&self.listeners).clear();
+        pi_ai::session_resources::cleanup_session_resources(Some(&self.session_id()));
     }
 
     /// Stop the active run, retry, compaction, and branch summary without waiting.
@@ -412,12 +470,16 @@ impl AgentSession {
         self.wait_for_idle().await;
     }
 
-    /// Text of the last assistant message, skipping aborted empty ones.
+    /// Skip empty replies unless the assistant stopped normally.
     pub fn last_assistant_text(&self) -> Option<String> {
         self.with_state(|state| {
             let last = state.messages.iter().rev().find_map(|message| match message {
                 Message::Assistant(assistant)
-                    if !(assistant.stop_reason == pi_ai::StopReason::Aborted && assistant.content.is_empty()) =>
+                    if assistant.stop_reason == pi_ai::StopReason::Stop
+                        || assistant
+                            .content
+                            .iter()
+                            .any(|block| block.as_text().is_some_and(|text| !text.trim().is_empty())) =>
                 {
                     Some(assistant)
                 }

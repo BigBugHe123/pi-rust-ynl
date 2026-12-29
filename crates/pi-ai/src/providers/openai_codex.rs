@@ -21,6 +21,7 @@ use tokio_tungstenite::tungstenite::Message as WsMessage;
 
 use self::events::{CodexError, CodexEvents};
 pub(crate) use self::request::DEFAULT_CODEX_BASE_URL;
+use self::request::configuration_update_effort;
 use self::request::fallback_session_id;
 use self::request::{Compat, HeaderList, build_body, cache_session_id, codex_input, extract_account_id};
 use self::request::{resolve_codex_websocket_url, sse_headers, uuid_v7, websocket_headers};
@@ -31,9 +32,10 @@ use self::websocket::{Continuation, DEFAULT_CONNECT_TIMEOUT_MS, Lease};
 use crate::providers::constrained_sampling::grammar_tool_input_properties;
 use crate::providers::openai_responses::ResponsesStream;
 use crate::registry::{ApiProvider, StreamOptions, Transport};
+use crate::simple_options::clamp_thinking_level;
 use crate::stream::{AssistantMessageEventStream, MessageBuilder, diagnostic, error_stream, event_channel};
-use crate::transcript::{declared_tools, normalize_context, resolve_transcript};
-use crate::types::{Context, Message, Model, StopReason};
+use crate::transcript::{declared_tools, normalize_context_view, resolve_transcript_view};
+use crate::types::{Context, Message, Model, StopReason, ThinkingLevel};
 
 const CONNECTION_LIMIT_REACHED: &str = "websocket_connection_limit_reached";
 const PREVIOUS_RESPONSE_NOT_FOUND: &str = "previous_response_not_found";
@@ -51,13 +53,18 @@ impl ApiProvider for OpenAICodexResponses {
         };
         let (sender, stream) = event_channel();
         let mut builder = MessageBuilder::new(model, sender);
+        builder.message_mut().provider_thinking_level = configuration_update_effort(model, &options);
+        // Later requests find persistent turns by this level, also without the agent loop.
+        if options.reasoning.map(|level| clamp_thinking_level(model, level)) == Some(ThinkingLevel::Persistent) {
+            builder.message_mut().thinking_level.get_or_insert(ThinkingLevel::Persistent);
+        }
         let (model, context) = (model.clone(), context.clone());
-        tokio::spawn(async move {
+        stream.with_producer(async move {
             let cancel = options.cancel.clone();
             let result = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(CodexError::Transport(String::new())),
-                result = execute(&model, &context, &options, &token, &mut builder) => result,
+                result = execute(&model, context, &options, &token, &mut builder) => result,
             };
             if cancel.is_cancelled() {
                 return builder.fail(StopReason::Aborted, "Request was aborted");
@@ -66,8 +73,7 @@ impl ApiProvider for OpenAICodexResponses {
                 Ok(reason) => builder.finish(reason),
                 Err(error) => builder.fail(StopReason::Error, error.message()),
             }
-        });
-        stream
+        })
     }
 }
 
@@ -86,20 +92,22 @@ struct Prepared {
 
 async fn prepare(
     model: &Model,
-    context: &Context,
+    context: Context,
     options: &StreamOptions,
     token: &str,
 ) -> Result<Prepared, CodexError> {
     let transport = |message: String| CodexError::Transport(message);
     let account = extract_account_id(token).map_err(transport)?;
     let compat = Compat::resolve(model);
-    let messages = resolve_transcript(normalize_context(context), compat.supports_mid_convo_system_messages);
+    let messages = resolve_transcript_view(normalize_context_view(&context), compat.supports_mid_convo_system_messages);
     let grammar = grammar_tool_input_properties(&declared_tools(&messages), compat.supports_grammar_tools)
         .map_err(transport)?
         .into_iter()
         .collect();
     let session = cache_session_id(options);
     let mut body = build_body(model, &messages, options, session.as_deref(), &grammar).map_err(transport)?;
+    drop(messages);
+    drop(context);
     if let Some(hook) = &options.on_payload
         && let Some(replacement) = hook(&body, model).await
     {
@@ -131,12 +139,12 @@ fn new_events(prepared: &Prepared, options: &StreamOptions, started: bool) -> Co
 
 async fn execute(
     model: &Model,
-    context: &Context,
+    context: Context,
     options: &StreamOptions,
     token: &str,
     builder: &mut MessageBuilder,
 ) -> Result<StopReason, CodexError> {
-    let prepared = prepare(model, context, options, token).await?;
+    let mut prepared = prepare(model, context, options, token).await?;
     let fallback = fallback_session_id(options);
     let session = fallback.as_deref();
     let transport = options.transport.unwrap_or(Transport::Auto);
@@ -149,7 +157,7 @@ async fn execute(
         let (mut retried_limit, mut retried_missing) = (false, false);
         loop {
             let mut events = new_events(&prepared, options, started);
-            let result = websocket_request(&prepared, &mut events, builder, options).await;
+            let result = websocket_request(&mut prepared, &mut events, builder, options).await;
             started = events.started;
             let error = match result {
                 Ok(reason) => return Ok(reason),
@@ -189,33 +197,37 @@ async fn execute(
     sse::request(&prepared, &mut events, builder, options).await
 }
 
-fn without_input(body: &Value) -> Value {
-    let mut body = body.clone();
-    if let Some(object) = body.as_object_mut() {
-        object.remove("input");
-        object.remove("previous_response_id");
-    }
-    body
+/// The context clamp can change `max_output_tokens`; it only limits the new response.
+fn continuation_params(body: &Map<String, Value>) -> BTreeMap<&str, &Value> {
+    body.iter()
+        .filter(|(key, _)| !matches!(key.as_str(), "input" | "previous_response_id" | "max_output_tokens"))
+        .map(|(key, value)| (key.as_str(), value))
+        .collect()
+}
+
+fn input_items(body: &Map<String, Value>) -> &[Value] {
+    body.get("input").and_then(Value::as_array).map_or(&[], Vec::as_slice)
 }
 
 /// The body with only new input and `previous_response_id`, when the cached socket's last
 /// request is a prefix of this one; otherwise `None` and the full body is sent.
 fn continuation_body(continuation: &Continuation, body: &Value) -> Option<Value> {
-    if without_input(body) != without_input(&continuation.last_request_body) || continuation.last_response_id.is_empty()
-    {
+    let body = body.as_object()?;
+    let previous = continuation.last_request_body.as_object()?;
+    if continuation.last_response_id.is_empty() || continuation_params(body) != continuation_params(previous) {
         return None;
     }
-    let current = body.get("input").and_then(Value::as_array).cloned().unwrap_or_default();
-    let mut baseline =
-        continuation.last_request_body.get("input").and_then(Value::as_array).cloned().unwrap_or_default();
-    baseline.extend(continuation.last_response_items.iter().cloned());
-    if current.len() < baseline.len() || current[..baseline.len()] != baseline[..] {
-        return None;
+    let delta = input_items(body)
+        .strip_prefix(input_items(previous))?
+        .strip_prefix(continuation.last_response_items.as_slice())?;
+    let mut next = Map::new();
+    for (key, value) in body {
+        // Reserve the input's position without copying the history.
+        next.insert(key.clone(), if key == "input" { Value::Null } else { value.clone() });
     }
-    let mut next = body.clone();
-    next["previous_response_id"] = json!(continuation.last_response_id);
-    next["input"] = Value::Array(current[baseline.len()..].to_vec());
-    Some(next)
+    next.insert("previous_response_id".into(), json!(continuation.last_response_id));
+    next.insert("input".into(), Value::Array(delta.to_vec()));
+    Some(Value::Object(next))
 }
 
 fn close_message(frame: Option<tokio_tungstenite::tungstenite::protocol::CloseFrame>) -> String {
@@ -230,7 +242,7 @@ fn close_message(frame: Option<tokio_tungstenite::tungstenite::protocol::CloseFr
 }
 
 async fn websocket_request(
-    prepared: &Prepared,
+    prepared: &mut Prepared,
     events: &mut CodexEvents,
     builder: &mut MessageBuilder,
     options: &StreamOptions,
@@ -242,19 +254,21 @@ async fn websocket_request(
     let mut lease = websocket::acquire(&url, headers, session, account, env, connect_timeout).await?;
     // Upstream checks the configured transport, so an unset (default auto) transport sends full context.
     let cached_context = matches!(options.transport, Some(Transport::WebsocketCached | Transport::Auto));
-    let previous = lease.continuation.take();
-    let delta =
-        previous.as_ref().filter(|_| cached_context && lease.cached).and_then(|c| continuation_body(c, &prepared.body));
-    let request_body = delta.unwrap_or_else(|| prepared.body.clone());
-    record_request_stats(session, &lease, cached_context, &request_body);
-    let result = stream_response(&mut lease, &request_body, events, builder, options).await;
+    let delta = lease
+        .continuation
+        .take()
+        .filter(|_| cached_context && lease.cached)
+        .and_then(|c| continuation_body(&c, &prepared.body));
+    let request_body = delta.as_ref().unwrap_or(&prepared.body);
+    record_request_stats(session, &lease, cached_context, request_body);
+    let result = stream_response(&mut lease, request_body, events, builder, options).await;
     match result {
         Ok(reason) => {
             let continuation = (cached_context && lease.cached)
                 .then(|| builder.message().response_id.clone())
                 .flatten()
                 .map(|response_id| Continuation {
-                    last_request_body: prepared.body.clone(),
+                    last_request_body: prepared.body.take(),
                     last_response_id: response_id,
                     last_response_items: response_items(prepared, builder),
                 });
@@ -271,7 +285,8 @@ async fn websocket_request(
 /// Output items of this response as they appear in the next request's input.
 fn response_items(prepared: &Prepared, builder: &MessageBuilder) -> Vec<Value> {
     let output = [Message::Assistant(builder.message().clone())];
-    codex_input(&prepared.model, &output, prepared.compat, &prepared.grammar)
+    codex_input(&prepared.model, &output, prepared.compat, &prepared.grammar, None, None)
+        .map(|input| input.items)
         .unwrap_or_default()
         .into_iter()
         .filter(|item| !matches!(item["type"].as_str(), Some("function_call_output" | "custom_tool_call_output")))
@@ -344,4 +359,40 @@ async fn stream_response(
         }
     }
     events.end(builder)
+}
+
+#[cfg(test)]
+mod continuation_tests {
+    use super::*;
+
+    fn cached() -> Continuation {
+        Continuation {
+            last_request_body: json!({"model": "m", "input": ["first"], "store": false}),
+            last_response_id: "resp_1".into(),
+            last_response_items: vec![json!("reply")],
+        }
+    }
+
+    #[test]
+    fn delta_keeps_current_field_order_and_overrides_the_previous_id() {
+        let body =
+            json!({"store": false, "input": ["first", "reply", "next"], "model": "m", "previous_response_id": "old"});
+        let delta = continuation_body(&cached(), &body).unwrap();
+        let expected = json!({"store": false, "input": ["next"], "model": "m", "previous_response_id": "resp_1"});
+        assert_eq!(delta.to_string(), expected.to_string());
+    }
+
+    #[test]
+    fn changed_parameters_or_incomplete_prefix_require_full_context() {
+        let cached = cached();
+        for body in [
+            json!({"model": "m", "input": ["first", "reply"]}),
+            json!({"model": "m", "input": ["first", "reply"], "store": false, "extra": null}),
+            json!({"model": "m", "input": ["changed", "reply"], "store": false}),
+            json!({"model": "m", "input": ["first", "changed"], "store": false}),
+            json!({"model": "m", "input": ["first"], "store": false}),
+        ] {
+            assert_eq!(continuation_body(&cached, &body), None);
+        }
+    }
 }

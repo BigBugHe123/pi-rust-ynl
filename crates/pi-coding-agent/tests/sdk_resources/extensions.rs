@@ -138,6 +138,32 @@ async fn factories_and_files_serve_one_child_session_per_reload() {
     assert_eq!(h.provider.requests().len(), 2);
 }
 
+const PROMPT_HOOKS: &str = r#"
+    const append = { name: 'append', factory: (pi) => pi.on('before_agent_start', (event) => {
+      event.systemPromptOptions.appendSystemPrompt = 'APPEND-MARK';
+    }) };
+    const boundary = { name: 'boundary', factory: (pi) => pi.on('before_agent_start', (event) => (
+      { systemPrompt: `${event.systemPrompt}\nBOUNDARY-MARK` }
+    )) };
+    const loader = new DefaultResourceLoader({ cwd: ctx.cwd, agentDir, noExtensions: true,
+      extensionFactories: [append, boundary] });
+    await loader.reload();
+    const { session } = await child(loader);
+    await session.prompt('hello');
+    session.dispose();
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn factory_before_agent_start_edits_reach_the_child_system_prompt() {
+    let body = [UNTIL, PROMPT_HOOKS].concat();
+    let (h, _root, _data) = run(&body, |h, _root| h.provider.push(FauxResponse::text("done"))).await;
+    let requests = h.provider.requests();
+    assert_eq!(requests.len(), 1);
+    let system = pi_ai::transcript::flatten_context(&requests[0]).system_prompt.unwrap_or_default();
+    assert!(system.contains("APPEND-MARK"), "{system}");
+    assert!(system.ends_with("BOUNDARY-MARK"), "{system}");
+}
+
 const LIFECYCLE: &str = r#"
     let captured, firstApi;
     let [failedCalls, calls, hostCalls] = [0, 0, 0];
@@ -220,4 +246,149 @@ async fn child_sessions_see_the_loader_trust_and_stored_overrides() {
     let refused = "createAgentSession.systemPrompt with a DefaultResourceLoader is not supported in pi-rust";
     assert_eq!(data["systemPrompt"], refused);
     assert!(h.provider.requests().is_empty());
+}
+
+const BIND: &str = r#"
+    const seen = { starts: [], ends: [], reports: [] };
+    const tracker = { name: 'tracker', factory: (pi) => {
+      pi.on('session_start', (event, ctx) => {
+        seen.starts.push([event.reason, ctx.mode, ctx.sessionManager.getSessionId()]);
+      });
+      pi.on('agent_end', (_event, ctx) => { seen.ends.push(ctx.sessionManager.getSessionId()); });
+    } };
+    const failing = { name: 'failing', factory: (pi) => pi.on('session_start', () => { throw new Error('start failed'); }) };
+    const loader = new DefaultResourceLoader({ cwd: ctx.cwd, agentDir, noExtensions: true,
+      extensionFactories: [tracker, failing] });
+    await loader.reload();
+    const { session } = await createAgentSession({ model: ctx.model, resourceLoader: loader,
+      sessionManager: SessionManager.inMemory(ctx.cwd), sessionStartEvent: { type: 'session_start', reason: 'resume' },
+      settingsManager: SettingsManager.inMemory({ retry: { enabled: false }, compaction: { enabled: false } }) });
+    result.beforeBind = seen.starts.length;
+    await session.bindExtensions({ mode: 'print', onError: (report) => seen.reports.push([report.extensionPath, report.event, report.error]) });
+    result.reportsAtBind = seen.reports.length;
+    await session.prompt('hello');
+    result.sessionId = session.sessionId;
+    result.badOption = await fail(() => session.bindExtensions({ uiContext: {} }));
+    session.dispose();
+    Object.assign(result, seen);
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bind_extensions_starts_a_child_session_with_its_start_event() {
+    let (h, _root, data) = run(BIND, |h, _root| h.provider.push(FauxResponse::text("done"))).await;
+    let id = data["sessionId"].as_str().unwrap();
+    assert_eq!(data["beforeBind"], 0, "createAgentSession emits no session_start");
+    assert_eq!(data["starts"], json!([["resume", "print", id]]));
+    assert_eq!(data["reportsAtBind"], 1, "onError reports arrive before bindExtensions resolves");
+    assert_eq!(data["reports"], json!([["<inline:failing>", "session_start", "start failed"]]));
+    assert_eq!(data["ends"], json!([id]));
+    assert_eq!(data["badOption"], "AgentSession.bindExtensions.uiContext is not supported in pi-rust");
+    assert_eq!(h.provider.requests().len(), 1);
+}
+
+const RUNNER: &str = r#"
+    const seen = [];
+    const closer = { name: 'closer', factory: (pi) => {
+      pi.on('session_shutdown', (event, ctx) => { seen.push([event.reason, ctx.sessionManager.getSessionId()]); });
+      pi.on('session_before_switch', () => ({ cancel: true }));
+    } };
+    const loader = new DefaultResourceLoader({ cwd: ctx.cwd, agentDir, noExtensions: true, extensionFactories: [closer] });
+    await loader.reload();
+    const { session } = await child(loader);
+    await session.bindExtensions({ mode: 'print' });
+    const runner = session.extensionRunner;
+    result.has = [runner.hasHandlers('session_shutdown'), runner.hasHandlers('agent_end'),
+      session.hasExtensionHandlers('session_shutdown')];
+    result.before = (await runner.emit({ type: 'session_before_switch', reason: 'new' })) ?? null;
+    result.emitted = (await runner.emit({ type: 'session_shutdown', reason: 'quit' })) ?? null;
+    result.sessionId = session.sessionId;
+    session.dispose();
+    result.seen = seen;
+    const { session: bare } = await child();
+    result.bare = [bare.extensionRunner.hasHandlers('session_shutdown'),
+      (await bare.extensionRunner.emit({ type: 'session_shutdown', reason: 'quit' })) ?? null];
+    bare.dispose();
+"#;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn extension_runner_emits_to_the_extensions_of_a_child_session() {
+    let body = [UNTIL, RUNNER].concat();
+    let (h, _root, data) = run(&body, |_, _| {}).await;
+    assert_eq!(data["has"], json!([true, false, true]));
+    assert_eq!(data["before"], json!({"cancel": true}));
+    assert_eq!(data["emitted"], Value::Null);
+    assert_eq!(data["seen"], json!([["quit", data["sessionId"]]]));
+    assert_eq!(data["bare"], json!([false, null]));
+    assert!(h.provider.requests().is_empty());
+}
+
+const EMPTY_RUNTIME: &str = r#"
+    const loader = new DefaultResourceLoader({ cwd: ctx.cwd, agentDir, noExtensions: true });
+    const pending = (runtime) => [runtime.pendingProviderRegistrations, runtime.pendingNativeProviderRegistrations]
+      .map((list) => Array.isArray(list) && list.length);
+    result.beforeReload = pending(loader.getExtensions().runtime);
+    await loader.reload();
+    const first = loader.getExtensions().runtime;
+    result.afterReload = pending(first);
+    result.same = loader.getExtensions().runtime === first;
+    // pi-subagents' flushQueuedProviderRegistrations, before it starts a child session on the loader.
+    for (const { name } of first.pendingProviderRegistrations) result.flushed = name;
+    first.pendingProviderRegistrations = [];
+    await loader.reload();
+    result.fresh = loader.getExtensions().runtime !== first;
+    const { session } = await child(loader);
+    await session.prompt('hello');
+    session.dispose();
+"#;
+
+/// Upstream `loadExtensions` returns a runtime even when there are no extensions. pi-subagents reads its
+/// pending provider registrations before each child session, so `undefined` failed every background run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_loader_without_extensions_still_has_a_runtime() {
+    let body = [UNTIL, EMPTY_RUNTIME].concat();
+    let (h, _root, data) = run(&body, |h, _root| h.provider.push(FauxResponse::text("done"))).await;
+    assert_eq!(data["beforeReload"], json!([0, 0]), "{data}");
+    assert_eq!(data["afterReload"], json!([0, 0]), "{data}");
+    assert_eq!(data["same"], true);
+    assert_eq!(data["fresh"], true, "each reload gets its own runtime, as upstream");
+    assert!(data.get("flushed").is_none(), "{data}");
+    assert_eq!(h.provider.requests().len(), 1);
+}
+
+const FILE_RUNTIME: &str = r#"
+    // pi-subagents' child loader: ambient file extensions, an `extensionsOverride` that spreads the result,
+    // then its provider flush and a child session on the loader.
+    const loader = new DefaultResourceLoader({ cwd: ctx.cwd, agentDir,
+      additionalExtensionPaths: [join(root, 'ext', 'file-provider.ts')], extensionsOverride: (base) => ({ ...base }) });
+    await loader.reload();
+    const { runtime, extensions } = loader.getExtensions();
+    result.paths = extensions.map((extension) => extension.path);
+    result.pending = runtime && [runtime.pendingProviderRegistrations, runtime.pendingNativeProviderRegistrations,
+      runtime.pendingVirtualModelRegistrations].map((list) => Array.isArray(list) && list.length);
+    runtime.pendingProviderRegistrations = [];
+    const { session } = await child(loader);
+    result.fileModel = new ModelRegistry({ _sdkRuntimeId: 0 }).find('file-prov', 'f1')?.id ?? null;
+    await session.prompt('hello');
+    session.dispose();
+"#;
+
+/// pi-subagents 0.91.0 background runs load ambient extensions. With file extensions the loader's runtime
+/// threw `ERR_PI_UNSUPPORTED` from a non-enumerable getter, so the spread result had none and every child
+/// failed with "cannot read property 'pendingProviderRegistrations' of undefined".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_loader_with_file_extensions_has_a_runtime() {
+    let body = [UNTIL, FILE_RUNTIME].concat();
+    let (h, root, data) = run(&body, |h, root| {
+        let provider = "export default (pi) => pi.registerProvider('file-prov', { baseUrl: 'http://127.0.0.1:9', \
+                        api: 'openai-completions', apiKey: 'file-key', models: [{ id: 'f1', name: 'F1', \
+                        reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, \
+                        cacheWrite: 0 }, contextWindow: 1000, maxTokens: 100 }] });\n";
+        write(&root.join("ext/file-provider.ts"), provider);
+        h.provider.push(FauxResponse::text("done"));
+    })
+    .await;
+    assert_eq!(data["paths"], json!([root.join("ext").join("file-provider.ts")]), "{data}");
+    assert_eq!(data["pending"], json!([0, 0, 0]), "file extension providers are not queued on the runtime");
+    assert_eq!(data["fileModel"], "f1", "the child session still registered the file extension's provider");
+    assert_eq!(h.provider.requests().len(), 1);
 }

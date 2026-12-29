@@ -34,6 +34,11 @@ if (mode === "echo") {
   spawnSync(process.execPath, [__filename, "inherit-sync"], { stdio: "inherit" });
   spawn(process.execPath, [__filename, "inherit-leaf"], { stdio: "inherit" });
   process.on("message", () => process.exit(0));
+} else if (mode === "descriptors") {
+  // Close the write end while still running, so the parent's 'end' comes from closeSync.
+  fs.writeFileSync(4, fs.readFileSync(3, "utf8").toUpperCase());
+  fs.closeSync(4);
+  setInterval(() => {}, 1000);
 } else if (mode === "inherit-sync") {
   process.stdout.write("sync\n");
 } else if (mode === "inherit-leaf") {
@@ -62,7 +67,7 @@ async fn fork_cases() {
         &runtime,
         &root,
         r#"
-const { fork, spawn, execFileSync } = require("child_process");
+const { fork, spawn, spawnSync, execFileSync } = require("child_process");
 const fs = require("fs");
 const path = require("path");
 const script = path.join(__dirname, "child.js");
@@ -124,6 +129,8 @@ fs.writeFileSync(path.join(__dirname, "stage"), "const reversed = execFileSync(p
 const reversed = execFileSync(process.execPath, [script, "stdin-sync"], { input: "pi-js", timeout: 60000 }).toString();
 fs.writeFileSync(path.join(__dirname, "stage"), "const printed = execFileSync(process.execPath, [-p, [1 + 2, ");
 const printed = execFileSync(process.execPath, ["-p", "[1 + 2, process.argv.length, typeof require]", "extra"], { timeout: 60000 }).toString();
+// Not a script on disk, so the child runs as the host binary, which exits 97 under the guard.
+const host = spawnSync(process.execPath, ["--mode", "rpc"], { timeout: 60000 }).status;
 
 const err = (fn) => { try { fn(); return "no error"; } catch (e) { return e.code; } };
 const probe = fork(script, ["advanced"]);
@@ -135,7 +142,7 @@ await new Promise((resolve) => probe.on("close", resolve));
 return {
   sent, replies, closed, events, afterSend, disconnectError, exitMessages, exitOrder,
   back: [back.map instanceof Map, back.map.get(1).deep[0] === 1n, back.map.get(1).deep.length, back.date instanceof Date && back.date.getTime(), [...back.set], Number.isNaN(back.nan), Buffer.isBuffer(back.buf) && back.buf.toString(), back.self === back],
-  silentOut, silentCode, readerOut, reversed, printed, errors, connected: child.connected,
+  silentOut, silentCode, readerOut, reversed, printed, host, errors, connected: child.connected,
 };
 "#,
     )
@@ -161,6 +168,7 @@ return {
     assert_eq!(actual["readerOut"], "ABC DEF|undefined");
     assert_eq!(actual["reversed"], "sj-ip");
     assert_eq!(actual["printed"], "[ 3, 2, 'function' ]\n");
+    assert_eq!(actual["host"], 97);
     assert_eq!(
         actual["errors"],
         json!([
@@ -174,6 +182,33 @@ return {
     assert_eq!(actual["connected"], false);
     assert_eq!(capture.stderr(), "");
     inherit_case(&runtime, &root).await;
+    if cfg!(unix) {
+        descriptor_case(&runtime, &root).await;
+    }
+}
+
+/// The child reads and closes descriptors it inherited, as a Node child would.
+async fn descriptor_case(runtime: &pi_js::JsRuntime, root: &std::path::Path) {
+    let actual = run_cjs_within(
+        runtime,
+        root,
+        r#"
+const { spawn } = require("child_process");
+const fs = require("fs");
+const path = require("path");
+fs.writeFileSync(path.join(__dirname, "stage"), "descriptors: wait for the end of fd 4");
+const child = spawn(process.execPath, [path.join(__dirname, "child.js"), "descriptors"], { stdio: ["ignore", "ignore", "inherit", "pipe", "pipe"] });
+child.stdio[3].end("bootstrap");
+let out = "";
+child.stdio[4].on("data", (chunk) => (out += chunk));
+await new Promise((resolve) => child.stdio[4].on("end", resolve));
+child.kill();
+return out;
+"#,
+        120,
+    )
+    .await;
+    assert_eq!(actual, "BOOTSTRAP");
 }
 
 /// The leaf gets its input and writes its output after the middle process exits, so both must

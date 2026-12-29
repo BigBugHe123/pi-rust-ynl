@@ -2,6 +2,7 @@
 //!
 //! Two independent limits apply (lines and bytes); whichever is hit first wins.
 
+use pi_codemode::js::{utf16_len, utf16_slice};
 use serde::Serialize;
 
 pub const DEFAULT_MAX_LINES: usize = 2000;
@@ -74,9 +75,9 @@ pub fn format_size(bytes: usize) -> String {
     }
 }
 
-fn untruncated(content: &str, total_lines: usize, opts: TruncationOptions) -> TruncationResult {
+fn dimensions(content: &str, total_lines: usize, opts: TruncationOptions) -> TruncationResult {
     TruncationResult {
-        content: content.to_string(),
+        content: String::new(),
         truncated: false,
         truncated_by: None,
         total_lines,
@@ -93,55 +94,47 @@ fn untruncated(content: &str, total_lines: usize, opts: TruncationOptions) -> Tr
 /// Keep the first lines/bytes. Never returns partial lines; if the first line alone exceeds
 /// the byte limit, returns empty content with `first_line_exceeds_limit` set.
 pub fn truncate_head(content: &str, opts: TruncationOptions) -> TruncationResult {
-    let lines = split_lines_for_counting(content);
-    let total_lines = lines.len();
+    let total_lines = content.bytes().filter(|&byte| byte == b'\n').count()
+        + usize::from(!content.is_empty() && !content.ends_with('\n'));
+    let base = dimensions(content, total_lines, opts);
     if total_lines <= opts.max_lines && content.len() <= opts.max_bytes {
-        return untruncated(content, total_lines, opts);
+        return TruncationResult { content: content.to_owned(), ..base };
     }
-    let base = TruncationResult {
-        truncated: true,
-        truncated_by: Some(TruncatedBy::Bytes),
-        output_lines: 0,
-        output_bytes: 0,
-        content: String::new(),
-        ..untruncated(content, total_lines, opts)
-    };
-    if lines[0].len() > opts.max_bytes {
-        return TruncationResult { first_line_exceeds_limit: true, ..base };
-    }
-
-    let mut kept: Vec<&str> = Vec::new();
-    let mut bytes = 0usize;
-    let mut truncated_by = TruncatedBy::Lines;
-    for (i, line) in lines.iter().enumerate().take(opts.max_lines) {
-        let line_bytes = line.len() + usize::from(i > 0);
-        if bytes + line_bytes > opts.max_bytes {
-            truncated_by = TruncatedBy::Bytes;
+    let mut bytes = 0;
+    let mut kept = 0;
+    let mut by = TruncatedBy::Lines;
+    for line in content.split_terminator('\n') {
+        let end = bytes + usize::from(kept > 0) + line.len();
+        if kept > 0 && kept == opts.max_lines {
             break;
         }
-        kept.push(line);
-        bytes += line_bytes;
+        if end > opts.max_bytes {
+            by = TruncatedBy::Bytes;
+            break;
+        }
+        if opts.max_lines == 0 {
+            break;
+        }
+        bytes = end;
+        kept += 1;
     }
-    if kept.len() >= opts.max_lines && bytes <= opts.max_bytes {
-        truncated_by = TruncatedBy::Lines;
-    }
-    let out = kept.join("\n");
     TruncationResult {
-        truncated_by: Some(truncated_by),
-        output_lines: kept.len(),
-        output_bytes: out.len(),
-        content: out,
+        truncated: true,
+        truncated_by: Some(by),
+        first_line_exceeds_limit: kept == 0 && by == TruncatedBy::Bytes,
+        output_lines: kept,
+        output_bytes: bytes,
+        content: content[..bytes].to_owned(),
         ..base
     }
 }
 
-/// Keep the last lines/bytes. May return a partial line when the last line alone exceeds
-/// the byte limit (`last_line_partial`).
+/// Keep the tail within both limits. A partial last line can precede trailing blank lines.
 pub fn truncate_tail(content: &str, opts: TruncationOptions) -> TruncationResult {
     let lines = split_lines_for_counting(content);
     let total_lines = lines.len();
     if total_lines <= opts.max_lines && content.len() <= opts.max_bytes {
-        return untruncated(content, total_lines, opts);
+        return TruncationResult { content: content.to_owned(), ..dimensions(content, total_lines, opts) };
     }
 
     let mut kept: Vec<&str> = Vec::new();
@@ -155,9 +148,11 @@ pub fn truncate_tail(content: &str, opts: TruncationOptions) -> TruncationResult
         let line_bytes = line.len() + usize::from(!kept.is_empty());
         if bytes + line_bytes > opts.max_bytes {
             truncated_by = TruncatedBy::Bytes;
-            if kept.is_empty() {
-                let partial = truncate_str_to_bytes_from_end(line, opts.max_bytes);
-                bytes = partial.len();
+            let remaining = opts.max_bytes.saturating_sub(bytes + usize::from(!kept.is_empty()));
+            let only_blank_lines = remaining > 0 && !line.trim().is_empty() && kept.iter().all(|l| l.trim().is_empty());
+            if kept.is_empty() || only_blank_lines {
+                let partial = truncate_str_to_bytes_from_end(line, remaining);
+                bytes += usize::from(!kept.is_empty()) + partial.len();
                 kept.push(partial);
                 last_line_partial = true;
             }
@@ -178,7 +173,7 @@ pub fn truncate_tail(content: &str, opts: TruncationOptions) -> TruncationResult
         output_bytes: out.len(),
         content: out,
         last_line_partial,
-        ..untruncated(content, total_lines, opts)
+        ..dimensions(content, total_lines, opts)
     }
 }
 
@@ -194,10 +189,10 @@ pub(crate) fn truncate_str_to_bytes_from_end(s: &str, max_bytes: usize) -> &str 
     &s[start..]
 }
 
-/// Truncate a single line to `max_chars` characters, adding a `... [truncated]` suffix.
+/// Truncate a single line to `max_chars` UTF-16 units, adding a `... [truncated]` suffix.
 pub fn truncate_line(line: &str, max_chars: usize) -> (String, bool) {
-    match line.char_indices().nth(max_chars) {
-        None => (line.to_string(), false),
-        Some((idx, _)) => (format!("{}... [truncated]", &line[..idx]), true),
+    if utf16_len(line) <= max_chars {
+        return (line.to_string(), false);
     }
+    (format!("{}... [truncated]", utf16_slice(line, 0, max_chars)), true)
 }

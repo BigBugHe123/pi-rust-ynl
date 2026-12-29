@@ -59,6 +59,8 @@ function scopedJson(scoped) {
 export function footerJson() {
 	const read = (kind) => safe(() => call("ui.footer", 0, kind));
 	const footer = { gitBranch: read("gitBranch") };
+	const statuses = read("statuses");
+	if (statuses !== null) footer.extensionStatuses = statuses;
 	const stats = read("sessionStats");
 	const runState = read("runState");
 	if (stats !== null) footer.sessionStats = stats;
@@ -159,14 +161,16 @@ function indicatorOptions({ frames, intervalMs }) {
 }
 
 /** `ui.setChatStyle` params with the known keys only. */
-function chatStyle({ userPrefix, assistantPrefix, collapseThinking, roundedEditor, editorBorderColor, promptLayout }) {
+function chatStyle({ userPrefix, userMessageStyle, assistantPrefix, collapseThinking, roundedEditor, editorBorderColor, promptLayout, promptMetadata }) {
 	return {
 		userPrefix: optionalText(userPrefix),
+		userMessageStyle: optionalText(userMessageStyle),
 		assistantPrefix: optionalText(assistantPrefix),
 		collapseThinking: collapseThinking === true,
 		roundedEditor: roundedEditor === true,
 		editorBorderColor: optionalText(editorBorderColor),
 		promptLayout: optionalText(promptLayout),
+		promptMetadata: optionalText(promptMetadata),
 	};
 }
 
@@ -188,6 +192,8 @@ async function piCall(state, { target, method, args = [] }) {
 	return toJson(await member.apply(object, args));
 }
 
+export const CUSTOM_MESSAGE_IDS = "session.findCustomMessageIds";
+
 const CTX_METHODS = new Set([
 	"ui.notify",
 	"ui.select",
@@ -208,6 +214,7 @@ const CTX_METHODS = new Set([
 	"ui.setFooter",
 	"ui.custom",
 	"session.getEntries",
+	CUSTOM_MESSAGE_IDS,
 	"session.getBranch",
 	"model.get",
 	"model.set",
@@ -270,6 +277,7 @@ export function hostMethods(state) {
 		"session.sendUserMessage": (p) => (pi.sendUserMessage(p.content, { deliverAs: p.deliverAs }), done()),
 		"session.appendEntry": (p) => (pi.appendEntry(p.customType, p.data), done()),
 		"session.getEntries": () => toJson(ctx().sessionManager.getEntries()),
+		[CUSTOM_MESSAGE_IDS]: (p) => ctx().sessionManager.findCustomMessageIds(p.customType ?? null, p.ids ?? null),
 		"event.context": (p) => {
 			const event = state.boundaryEvents.get(p.eventId);
 			if (!event) throw rpcError(-32602, `No turn_end or agent_before_settle event ${p.eventId} is in progress`);
@@ -347,7 +355,7 @@ export function hostMethods(state) {
 			try {
 				return toJson(await pi.callMcpTool(p.server, p.tool, p.args, { timeout: p.timeout, signal }));
 			} catch (error) {
-				throw typeof error?.code === "number" ? rpcError(error.code, error.message) : error;
+				throw typeof error?.code === "number" ? rpcError(error.code, error.message, error.data) : error;
 			}
 		},
 		"pi.call": (p) => piCall(state, p),

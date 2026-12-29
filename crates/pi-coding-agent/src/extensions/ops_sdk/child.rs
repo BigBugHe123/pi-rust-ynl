@@ -4,6 +4,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use futures::FutureExt;
+use pi_agent::{BeforeToolCallFn, BeforeToolCallResult};
 use pi_ai::{ContentBlock, ThinkingLevel};
 use pi_js::{JsError, JsRef};
 use serde::de::DeserializeOwned;
@@ -12,11 +14,14 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 use super::SdkState;
-use crate::agent_session::{AgentSession, PromptOptions, StreamingBehavior, compaction_result_json, lock};
+use crate::agent_session::{
+    AgentSession, PromptOptions, SdkEventMirror, StreamingBehavior, compaction_result_json, lock,
+};
+use crate::extension_ui::ExtensionMode;
 use crate::extensions::ops::{Args, error};
 use crate::extensions::ops_sdk_create::scoped_models;
 use crate::extensions::ops_session::{scoped_models_json, tool_info_json};
-use crate::extensions::runner::ExtensionRunner;
+use crate::extensions::runner::{ExtensionBindings, ExtensionError, ExtensionErrorFn, ExtensionRunner};
 
 enum Delivery {
     Event(Value),
@@ -44,8 +49,9 @@ impl Subscription {
 fn subscribe(host: JsRef, sdk: &SdkState, id: u64, session: &Arc<AgentSession>, key: u64) {
     let (sender, mut receiver) = mpsc::unbounded_channel();
     let events = sender.clone();
+    let mirror = std::sync::Mutex::new(SdkEventMirror::default());
     let listener = session.subscribe(move |event| {
-        let _ = events.send(Delivery::Event(event.to_json()));
+        let _ = events.send(Delivery::Event(event.to_sdk_json_with(&mut lock(&mirror))));
     });
     let weak = Arc::downgrade(session);
     let task = tokio::spawn(async move {
@@ -78,6 +84,109 @@ pub(super) fn unsubscribe(sdk: &SdkState, id: u64, session: Option<&AgentSession
     if let Some(subscription) = removed {
         subscription.stop(session);
     }
+}
+
+/// Passes the extension errors of a child to its `bindExtensions` `onError` callback, in order.
+pub(crate) struct ErrorRelay {
+    sender: mpsc::UnboundedSender<Delivery>,
+    task: JoinHandle<()>,
+}
+
+impl ErrorRelay {
+    pub(super) fn stop(self) {
+        self.task.abort();
+    }
+}
+
+fn relay_errors(host: JsRef, key: u64) -> (ErrorRelay, ExtensionErrorFn) {
+    let (sender, mut receiver) = mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        while let Some(delivery) = receiver.recv().await {
+            match delivery {
+                Delivery::Event(report) => {
+                    let _ = host.call_method("invokeCallback", vec![json!(key).into(), report.into()]).await;
+                }
+                Delivery::Flush(reply) => {
+                    let _ = reply.send(None);
+                }
+            }
+        }
+    });
+    let reports = sender.clone();
+    let on_error: ExtensionErrorFn = Arc::new(move |failure: &ExtensionError| {
+        let mut report =
+            json!({"extensionPath": failure.extension_path, "event": failure.event, "error": failure.error});
+        if let Some(stack) = &failure.stack {
+            report["stack"] = json!(stack);
+        }
+        let _ = reports.send(Delivery::Event(report));
+    });
+    (ErrorRelay { sender, task }, on_error)
+}
+
+/// `bindExtensions({ mode, onError })`: emit `session_start` and the startup events of the child's
+/// extensions. The `onError` reports raised meanwhile reach JavaScript before it resolves.
+async fn bind_extensions(runner: &ExtensionRunner, session: &AgentSession, args: &Args) -> Result<Value, JsError> {
+    let mode = match args.str(1)?.as_str() {
+        "tui" => ExtensionMode::Tui,
+        "rpc" => ExtensionMode::Rpc,
+        "json" => ExtensionMode::Json,
+        "print" => ExtensionMode::Print,
+        other => return Err(error(format!("Invalid extension mode: {other}"))),
+    };
+    let mut bindings = ExtensionBindings { mode, ..ExtensionBindings::default() };
+    let mut flush = None;
+    if let Some(key) = args.json(2).as_u64() {
+        let (relay, on_error) = relay_errors(runner.host().clone(), key);
+        bindings.on_error = Some(on_error);
+        flush = Some(relay.sender.clone());
+        if let Some(previous) = lock(&runner.sdk.error_relays).insert(args.u64(0), relay) {
+            previous.stop();
+        }
+    }
+    session.bind_extension_handlers(bindings).await;
+    if let Some(sender) = flush {
+        let (reply, answer) = oneshot::channel();
+        if sender.send(Delivery::Flush(reply)).is_ok() {
+            let _ = answer.await;
+        }
+    }
+    Ok(Value::Null)
+}
+
+/// `agent.beforeToolCall`: the JavaScript callback `key` answers `{ block, reason, terminate, args }`
+/// for each call. A thrown error blocks the call with its message.
+fn before_tool_call(host: JsRef, key: u64) -> BeforeToolCallFn {
+    Arc::new(move |call, _cancel| {
+        let host = host.clone();
+        // The serde tags of the message and content enums.
+        let (mut tool_call, mut message) = (json!(call.tool_call), json!(call.assistant_message));
+        tool_call["type"] = json!("toolCall");
+        message["role"] = json!("assistant");
+        let context = json!({"toolCall": tool_call, "args": call.args, "assistantMessage": message});
+        let args = call.args.clone();
+        async move {
+            let reply = match host.call_method("invokeCallback", vec![json!(key).into(), context.into()]).await {
+                Ok(reply) => reply.into_json(),
+                Err(failure) => {
+                    return Some(BeforeToolCallResult {
+                        block: true,
+                        reason: Some(failure.message),
+                        ..Default::default()
+                    });
+                }
+            };
+            let edited = reply.get("args").filter(|edited| **edited != args).cloned();
+            let block = reply["block"].as_bool().unwrap_or(false);
+            (block || edited.is_some()).then(|| BeforeToolCallResult {
+                block,
+                reason: reply["reason"].as_str().map(str::to_owned),
+                terminate: reply["terminate"].as_bool().unwrap_or(false),
+                args: edited,
+            })
+        }
+        .boxed()
+    })
 }
 
 /// Wait until the events emitted so far reached JavaScript; fail with a listener error.
@@ -121,7 +230,7 @@ fn state(session: &AgentSession) -> Value {
             "tools": tools,
             "messages": state.messages,
             "isStreaming": state.is_streaming,
-            "streamingMessage": state.streaming_message,
+            "streamingMessage": state.streaming_message.as_deref(),
             "pendingToolCalls": pending,
             "errorMessage": state.error_message,
         })
@@ -144,7 +253,7 @@ pub(super) fn read(session: &AgentSession, member: &str) -> Result<Value, JsErro
             json!({"tokens": usage.tokens, "contextWindow": usage.context_window, "percent": usage.percent})
         })),
         "state" => state(session),
-        "isIdle" => json!(session.is_idle()),
+        "isIdle" => json!(session.is_idle_for_extensions()),
         "isCompacting" => json!(session.is_compacting()),
         "pendingMessageCount" => json!(session.pending_message_count()),
         "steeringMessages" => json!(session.steering_messages()),
@@ -218,6 +327,24 @@ pub(super) fn control(runner: &ExtensionRunner, session: &Arc<AgentSession>, arg
             let (steering, follow_up) = session.clear_queue();
             json!({"steering": steering, "followUp": follow_up})
         }
+        "setBeforeToolCall" => {
+            let gate = args.json(2).as_u64().map(|key| before_tool_call(runner.host().clone(), key));
+            *lock(&session.sdk_before_tool_call) = gate;
+            Value::Null
+        }
+        "toolDefinition" => {
+            let name = args.str(2)?;
+            let info = session.all_tools().into_iter().find(|info| info.name == name);
+            let mut definition = info.as_ref().map_or(Value::Null, tool_info_json);
+            if info.is_some() && session.tool(&name).is_some_and(|tool| !tool.default_active()) {
+                definition["defaultActive"] = json!(false);
+            }
+            definition
+        }
+        "hasExtensionHandlers" => {
+            let event = args.str(2)?;
+            json!(session.extension_runner().is_some_and(|runner| runner.has_handlers(&event)))
+        }
         "cycleThinkingLevel" => json!(session.cycle_thinking_level(args.bool(2))),
         "cycleModel" => json!(session.cycle_model(args.str(2)? == "backward", args.bool(3)).map(|result| {
             json!({"model": result.model, "thinkingLevel": result.thinking_level, "isScoped": result.is_scoped})
@@ -285,6 +412,12 @@ pub(super) async fn run(runner: &ExtensionRunner, name: &str, args: &Args) -> Re
             session.abort().await;
             Value::Null
         }
+        "bindExtensions" => bind_extensions(runner, &session, args).await?,
+        // `extensionRunner.emit`: what `session_before_*` handlers returned.
+        "emitExtensionEvent" => match session.extension_runner() {
+            Some(extensions) => extensions.emit(args.json(1)).await,
+            None => Value::Null,
+        },
         _ => return Err(JsError::unsupported(&format!("AgentSession.{name}"))),
     })
 }

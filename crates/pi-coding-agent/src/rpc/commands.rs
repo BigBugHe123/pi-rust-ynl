@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use pi_ai::ContentBlock;
+use pi_ai::models::supported_thinking_levels;
+use pi_ai::simple_options::supports_fast;
 use serde_json::{Value, json};
 
 use super::server::{Reply, RpcServer, run_eagerly};
@@ -149,7 +151,17 @@ impl RpcServer {
                 ok(id, "cycle_model", Some(data))
             }
             RpcCommand::GetAvailableModels => {
-                let models = session.model_runtime().available_models();
+                let models: Vec<Value> = session
+                    .model_runtime()
+                    .available_models()
+                    .iter()
+                    .map(|model| {
+                        let mut value = json!(model);
+                        value["thinkingLevels"] = json!(supported_thinking_levels(model));
+                        value["fastModeAvailable"] = json!(supports_fast(model));
+                        value
+                    })
+                    .collect();
                 ok(id, "get_available_models", Some(json!({"models": models})))
             }
             RpcCommand::SetThinkingLevel { level } => {

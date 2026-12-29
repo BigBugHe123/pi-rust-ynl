@@ -131,9 +131,12 @@ OutgoingMessage.prototype._storeHeader = function (firstLine, headers) {
   if (this.sendDate && !state.date) head += `Date: ${new Date().toUTCString()}${CRLF}`;
   if (!state.connection) {
     const keepAlive = this.shouldKeepAlive && (state.contLen || this.useChunkedEncodingByDefault || this.agent);
-    if (keepAlive && this.shouldKeepAlive && !this._removedConnection) {
+    if (keepAlive && this.shouldKeepAlive && !this._removedConnection && this.maxRequestsOnConnectionReached) {
+      head += `Connection: close${CRLF}`;
+    } else if (keepAlive && this.shouldKeepAlive && !this._removedConnection) {
       head += `Connection: keep-alive${CRLF}`;
-      if (this._keepAliveTimeout && this._defaultKeepAlive) head += `Keep-Alive: timeout=${Math.floor(this._keepAliveTimeout / 1000)}${CRLF}`;
+      const max = ~~this._maxRequestsPerSocket > 0 ? `, max=${this._maxRequestsPerSocket}` : "";
+      if (this._keepAliveTimeout && this._defaultKeepAlive) head += `Keep-Alive: timeout=${Math.floor(this._keepAliveTimeout / 1000)}${max}${CRLF}`;
     } else if (!this._removedConnection) {
       this._last = true;
       head += `Connection: close${CRLF}`;
@@ -251,8 +254,12 @@ OutgoingMessage.prototype.end = function (chunk, encoding, callback) {
   else this._pending.push(["", "latin1", finish]);
   this.finished = true;
   this.writable = false;
-  this.emit("prefinish");
+  this._finish();
   return this;
+};
+
+OutgoingMessage.prototype._finish = function _finish() {
+  this.emit("prefinish");
 };
 
 OutgoingMessage.prototype._onFinish = function () {

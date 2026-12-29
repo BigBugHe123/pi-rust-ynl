@@ -11,7 +11,7 @@ use super::{AgentSession, SummarizationSource, lock};
 use crate::compaction::utils::user_content_text;
 use crate::compaction::{
     BranchSummaryOptions, CompactionDetails, ContextUsage, collect_entries_for_branch_summary, context_usage,
-    generate_branch_summary,
+    generate_branch_summary, resolve_tree_navigation_target,
 };
 use crate::export::{ExportTheme, ExportTool, HtmlExportOptions, export_session_html};
 use crate::session::usage::SessionStats;
@@ -86,6 +86,15 @@ enum BeforeTree {
     Summary(Box<PendingSummary>),
 }
 
+struct NavigationGuard<'a>(&'a AgentSession);
+
+impl Drop for NavigationGuard<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.state).branch_summary = None;
+        self.0.notify_idle();
+    }
+}
+
 /// What [`AgentSession::context_usage`] depends on: entries only grow, and every other change of
 /// them starts a new generation.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,33 +113,39 @@ impl AgentSession {
         target_id: &str,
         options: NavigateTreeOptions,
     ) -> anyhow::Result<NavigateTreeResult> {
-        if self.is_streaming() {
-            anyhow::bail!("Wait for the current response to finish before navigating the session tree.");
+        let cancel = CancellationToken::new();
+        {
+            let mut state = lock(&self.state);
+            if state.run_active || state.prompt_preflights > 0 {
+                anyhow::bail!("Wait for the current response to finish before navigating the session tree.");
+            }
+            if state.is_compacting() {
+                anyhow::bail!(
+                    "Wait for the current compaction or tree navigation to finish before navigating the session tree."
+                );
+            }
+            state.branch_summary = Some(cancel.clone());
         }
-        if self.is_compacting() {
-            anyhow::bail!(
-                "Wait for the current compaction or tree navigation to finish before navigating the session tree."
-            );
-        }
+        let navigating = NavigationGuard(self);
+        self.notify_idle();
         let (old_leaf, entries, common_ancestor) = {
             let session = self.session_manager();
             let old_leaf = session.leaf_id().map(String::from);
-            if old_leaf.as_deref() == Some(target_id) {
+            let Some(target) = session.get_entry(target_id) else { anyhow::bail!("Entry {target_id} not found") };
+            let (new_leaf, editor_text) = resolve_tree_navigation_target(target);
+            // The editor can receive a prompt even when the leaf stays the same.
+            if new_leaf == old_leaf && editor_text.is_none() {
                 return Ok(NavigateTreeResult::default());
             }
-            if session.get_entry(target_id).is_none() {
-                anyhow::bail!("Entry {target_id} not found");
-            }
-            let (entries, ancestor) = collect_entries_for_branch_summary(&session, old_leaf.as_deref(), target_id);
+            // Include the selected prompt because it leaves the model context.
+            let (entries, ancestor) =
+                collect_entries_for_branch_summary(&session, old_leaf.as_deref(), new_leaf.as_deref());
             (old_leaf, entries.into_iter().cloned().collect::<Vec<Entry>>(), ancestor)
         };
         let model = self.model();
         if options.summarize && model.is_none() {
             anyhow::bail!("No model available for summarization");
         }
-        let cancel = CancellationToken::new();
-        lock(&self.state).branch_summary = Some(cancel.clone());
-        self.notify_idle();
         let mut options = options;
         let hooked = self
             .before_tree(target_id, old_leaf.as_deref(), common_ancestor.as_deref(), &entries, &mut options, &cancel)
@@ -144,8 +159,6 @@ impl AgentSession {
                 _ => Ok(None),
             },
         };
-        lock(&self.state).branch_summary = None;
-        self.notify_idle();
         let summary = match summary {
             Ok(Some(Ok(summary))) => Some(summary),
             Ok(Some(Err(aborted))) => return Ok(aborted),
@@ -154,8 +167,19 @@ impl AgentSession {
         };
         let summarized = summary.is_some();
         let result = self.apply_navigation(target_id, summary, options.label.as_deref(), from_extension)?;
+        if let Some(model) = self.model().filter(|m| m.api == pi_ai::providers::acp::API) {
+            let leaf = self.session_manager().leaf_id().map(str::to_string);
+            let (_, point) = self.acp_branch_point(&model.provider, leaf.as_deref());
+            let pi = self.session_id();
+            let remote = self.fork_acp_session(&model.provider, false, point.as_deref()).await;
+            pi_ai::providers::acp::close_session(&pi).await;
+            crate::acp_client::host::bind_session(&self.services().agent_dir, &model.provider, &pi, remote)?;
+            lock(&self.state).acp_context = None;
+        }
         self.refresh_context();
         self.restore_tools_from_transcript(&[]);
+        // `session_tree` handlers can prompt or navigate again.
+        drop(navigating);
         if let Some(runner) = self.extension_runner() {
             let (new_leaf, summary_entry) = {
                 let session = self.session_manager();
@@ -261,15 +285,7 @@ impl AgentSession {
         let mut session = self.session_manager();
         let target =
             session.get_entry(target_id).cloned().ok_or_else(|| anyhow::anyhow!("Entry {target_id} not found"))?;
-        let (new_leaf, editor_text) = match target.data() {
-            EntryData::Message(Message::User(user)) => {
-                (target.parent_id().map(String::from), Some(user_content_text(&user.content, "")))
-            }
-            EntryData::CustomMessage(custom) => {
-                (target.parent_id().map(String::from), Some(user_content_text(&custom.content, "")))
-            }
-            _ => (Some(target_id.to_string()), None),
-        };
+        let (new_leaf, editor_text) = resolve_tree_navigation_target(&target);
         let label = label.filter(|label| !label.is_empty());
         let mut summary_entry_id = None;
         match summary {
@@ -292,6 +308,34 @@ impl AgentSession {
             }
         }
         Ok(NavigateTreeResult { editor_text, cancelled: false, aborted: false, summary_entry_id })
+    }
+
+    pub(super) async fn fork_acp_session(&self, provider: &str, tip: bool, point: Option<&str>) -> Option<String> {
+        match pi_ai::providers::acp::fork_session(provider, &self.session_id(), tip, point).await {
+            Ok(remote) => remote,
+            Err(error) => {
+                self.notify(&format!("Using local history: {error}"), super::NotifyLevel::Warning);
+                None
+            }
+        }
+    }
+
+    pub(super) fn acp_branch_point(&self, provider: &str, leaf: Option<&str>) -> (bool, Option<String>) {
+        let manager = self.session_manager();
+        let mut entry = leaf.and_then(|id| manager.get_entry(id));
+        while let Some(current) = entry {
+            if let EntryData::Message(Message::Assistant(reply)) = current.data() {
+                if reply.api != pi_ai::providers::acp::API || reply.provider != provider {
+                    break;
+                }
+                return (leaf == manager.leaf_id(), reply.response_id.clone());
+            }
+            if matches!(current.data(), EntryData::Message(Message::User(_))) {
+                break;
+            }
+            entry = current.parent_id().and_then(|id| manager.get_entry(id));
+        }
+        (false, None)
     }
 
     /// Cancel a running branch summary.
@@ -357,6 +401,17 @@ impl AgentSession {
     /// Current context use of the active branch. `tokens` is unknown right after compaction.
     pub fn context_usage(&self) -> Option<ContextUsage> {
         let model = self.limits_model()?;
+        if model.api == pi_ai::providers::acp::API
+            && let Some((provider, percent)) = &lock(&self.state).acp_context
+            && *provider == model.provider
+        {
+            return Some(ContextUsage {
+                context_window: model.context_window,
+                percent: Some(*percent),
+                tokens: (model.context_window > 0)
+                    .then(|| (*percent * model.context_window as f64 / 100.0).round() as u64),
+            });
+        }
         let manager = self.session_manager();
         let key = UsageKey {
             generation: manager.generation(),

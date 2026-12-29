@@ -146,8 +146,10 @@ impl OutputAccumulator {
     }
 
     pub fn snapshot(&mut self, persist_if_truncated: bool) -> OutputSnapshot {
-        let text = self.snapshot_text();
-        let tail = truncate_tail(text, TruncationOptions { max_lines: self.max_lines, max_bytes: self.max_bytes });
+        let tail = truncate_tail(
+            self.shown_text(),
+            TruncationOptions { max_lines: self.max_lines, max_bytes: self.max_bytes },
+        );
         let truncated = self.total_lines > self.max_lines || self.total_decoded_bytes > self.max_bytes;
         let truncated_by = truncated.then(|| {
             tail.truncated_by.unwrap_or(if self.total_decoded_bytes > self.max_bytes {
@@ -236,11 +238,15 @@ impl OutputAccumulator {
         }
     }
 
-    /// The retained tail within `max_bytes`, marked as truncated only when output is missing. When
-    /// the clipped tail is blank, the end of the over-long line before it stays.
-    fn read_retained_output(&self, max_bytes: usize) -> FullOutput {
+    /// Keep the partial first line if dropping it would leave only blank lines.
+    fn shown_text(&self) -> &str {
         let clipped = self.snapshot_text();
-        let retained = if clipped.trim().is_empty() { self.tail_text.as_str() } else { clipped };
+        if clipped.trim().is_empty() { &self.tail_text } else { clipped }
+    }
+
+    /// The retained tail within `max_bytes`, marked as truncated only when output is missing.
+    fn read_retained_output(&self, max_bytes: usize) -> FullOutput {
+        let retained = self.shown_text();
         let mut start = retained.len().saturating_sub(max_bytes);
         while !retained.is_char_boundary(start) {
             start += 1;

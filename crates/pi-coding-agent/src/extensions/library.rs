@@ -467,6 +467,7 @@ impl Driver {
             done,
             handle_key: None,
             blocked: None,
+            cancel: Default::default(),
         };
         self.state.panels.insert(surface.into(), Panel { lines, done: sender });
         let ui = runner.bindings().ui;

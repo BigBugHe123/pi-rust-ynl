@@ -108,33 +108,41 @@ pub fn kill_process_tree(pid: u32) {
 #[cfg(not(any(unix, windows)))]
 pub fn kill_process_tree(_pid: u32) {}
 
-/// Exit codes after a stop signal: 143 for SIGTERM, 129 for SIGHUP.
+/// Exit codes after a stop signal: 143 for SIGTERM, 129 for SIGHUP, 130 for SIGINT.
 pub const SIGTERM_EXIT_CODE: i32 = 143;
 pub const SIGHUP_EXIT_CODE: i32 = 129;
+pub const SIGINT_EXIT_CODE: i32 = 130;
 
+/// Subscribe before the terminal goes raw, even if the first poll comes after the first frame.
 /// Wait for SIGTERM (143) or SIGHUP (129). Never resolves when the handlers cannot be installed.
 #[cfg(unix)]
-pub async fn termination_signal() -> i32 {
+pub fn termination_signal() -> impl Future<Output = i32> {
     use tokio::signal::unix::{SignalKind, signal};
-    let (Ok(mut term), Ok(mut hangup)) = (signal(SignalKind::terminate()), signal(SignalKind::hangup())) else {
-        return std::future::pending().await;
-    };
-    tokio::select! {
-        _ = term.recv() => SIGTERM_EXIT_CODE,
-        _ = hangup.recv() => SIGHUP_EXIT_CODE,
+    let signals = (signal(SignalKind::terminate()), signal(SignalKind::hangup()));
+    async move {
+        let (Ok(mut term), Ok(mut hangup)) = signals else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            _ = term.recv() => SIGTERM_EXIT_CODE,
+            _ = hangup.recv() => SIGHUP_EXIT_CODE,
+        }
     }
 }
 
 /// Wait for Ctrl+Break or the console window closing, the Windows counterparts of SIGTERM.
 #[cfg(windows)]
-pub async fn termination_signal() -> i32 {
+pub fn termination_signal() -> impl Future<Output = i32> {
     use tokio::signal::windows::{ctrl_break, ctrl_close};
-    let (Ok(mut brk), Ok(mut close)) = (ctrl_break(), ctrl_close()) else {
-        return std::future::pending().await;
-    };
-    tokio::select! {
-        _ = brk.recv() => SIGTERM_EXIT_CODE,
-        _ = close.recv() => SIGHUP_EXIT_CODE,
+    let signals = (ctrl_break(), ctrl_close());
+    async move {
+        let (Ok(mut brk), Ok(mut close)) = signals else {
+            return std::future::pending().await;
+        };
+        tokio::select! {
+            _ = brk.recv() => SIGTERM_EXIT_CODE,
+            _ = close.recv() => SIGHUP_EXIT_CODE,
+        }
     }
 }
 
@@ -145,11 +153,24 @@ pub async fn termination_signal() -> i32 {
 
 pub use pi_tui::process_terminal::is_dead_terminal_error;
 
+/// Exit the process after stopping the stdio MCP servers that are still running. They have their own
+/// process group, so what a wrapper like `npx` started would outlive pi.
+pub fn exit_process(code: i32) -> ! {
+    pi_mcp::kill_live_process_groups();
+    std::process::exit(code)
+}
+
+/// [`exit_process`] with `next` in place of pi.
+pub fn exit_into(next: &crate::platform::process::NextProgram) -> ! {
+    pi_mcp::kill_live_process_groups();
+    std::process::exit(next.run())
+}
+
 /// Exit at once after the terminal died: kill tracked children and skip all cleanup, which
 /// would write restore sequences to the dead terminal (upstream `emergencyTerminalExit`).
 pub fn emergency_terminal_exit() -> ! {
     kill_tracked_detached_children();
-    std::process::exit(SIGHUP_EXIT_CODE)
+    exit_process(SIGHUP_EXIT_CODE)
 }
 
 /// Exit through [`emergency_terminal_exit`] when terminal reads or writes fail with a dead

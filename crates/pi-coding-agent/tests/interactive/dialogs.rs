@@ -59,7 +59,10 @@ async fn fast_command_toggles_and_saves_fast_mode() {
     local(async {
         let ui = start(Options::default()).await;
         ui.submit("/fast").await;
-        ui.wait_for("Fast mode on (the current model has no fast mode)").await;
+        ui.wait_for("Fast mode unavailable on this model. Enabled for supported models.").await;
+        ui.submit("/fast status").await;
+        ui.send("\r").await;
+        ui.wait_for("Fast mode unavailable for local/tiny").await;
         assert!(ui.session().fast_mode() && ui.session().settings().fast_mode());
         ui.submit("/fast off").await;
         ui.send("\r").await;
@@ -79,6 +82,24 @@ async fn settings_open_and_escape_restores_the_editor() {
         ui.wait_until("settings closed", |ui| !ui.screen().contains("Auto-compact")).await;
         ui.send("typed after").await;
         ui.wait_for("typed after").await;
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn experimental_opens_directly_and_is_only_suggested_when_populated() {
+    local(async {
+        let ui = start(Options::default()).await;
+        ui.send("/ex").await;
+        ui.wait_for("Browse installed extensions").await;
+        let suggested = ui.screen().contains("Manage alpha, beta, and experimental features");
+        ui.submit("perimental").await;
+        ui.wait_for("Experimental settings").await;
+        assert_eq!(suggested, !ui.screen().contains("No settings available"));
+        ui.send("\x1b").await;
+        ui.wait_until("experimental closed", |ui| !ui.screen().contains("Experimental settings")).await;
+        ui.submit("/settings").await;
+        ui.wait_for("Auto-compact").await;
     })
     .await;
 }

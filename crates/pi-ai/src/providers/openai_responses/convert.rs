@@ -6,14 +6,16 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 
 use crate::providers::common::{
-    compat_bool, data_url, has_images, sanitize_id, short_hash, take_chars, tool_result_text, transform_messages,
+    compat_bool, data_url, has_images, sanitize_id, short_hash, take_chars, tool_result_text, transformed_messages,
 };
 use crate::providers::constrained_sampling::{ResponsesToolOptions, convert_responses_tools, grammar_tool_input};
 use crate::transcript::{
-    TranscriptToolSupport, render_system_message_update, resolve_transcript, resolve_transcript_tools,
+    TranscriptToolSupport, render_system_message_update, resolve_transcript_tools, resolve_transcript_view,
     system_message_text,
 };
 use crate::types::{AssistantMessage, ContentBlock, Message, Model, SystemMessage, UserContent};
+
+use super::persistent::{DeadlineItems, PersistentWire, is_timing_item};
 
 /// Providers whose `call_id|item_id` tool call ids are replayed with their item id.
 const TOOL_CALL_PROVIDERS: &[&str] = &["openai", "openai-codex", "opencode"];
@@ -21,8 +23,6 @@ const TOOL_CALL_PROVIDERS: &[&str] = &["openai", "openai-codex", "opencode"];
 /// How [`convert_messages`] renders a transcript.
 #[derive(Clone, Debug)]
 pub(crate) struct ConvertOptions {
-    /// Send the leading system message as the first input item.
-    pub include_system_prompt: bool,
     /// Send later system messages in place; otherwise fold them into the leading one.
     pub supports_mid_convo_system_messages: bool,
     /// Declare every tool in `additional_tools` items.
@@ -39,12 +39,26 @@ pub(crate) struct ConvertOptions {
     /// same-model reply with its recorded level and one with this effort goes last, so earlier input
     /// never changes.
     pub configuration_update_effort: Option<String>,
+    /// Send the first effort as the request-level `reasoning.effort` instead of an item: the level of
+    /// the earliest retained same-model reply, or this request's effort when there is none. Items are
+    /// added only where the level changes. The baseline is in [`ConvertedInput::request_effort_baseline`].
+    pub effort_baseline_initial: bool,
+    /// How persistent reasoning travels, when the request uses it.
+    pub persistent: Option<PersistentWire>,
+    /// The wire carries deadlines in developer messages (Codex, Sign in with ChatGPT), so earlier
+    /// persistent turns keep theirs whatever this request uses.
+    pub harness_deadlines: bool,
+}
+
+/// Input items plus the request-level effort chosen by [`ConvertOptions::effort_baseline_initial`].
+pub(crate) struct ConvertedInput {
+    pub items: Vec<Value>,
+    pub request_effort_baseline: Option<String>,
 }
 
 impl Default for ConvertOptions {
     fn default() -> Self {
         Self {
-            include_system_prompt: true,
             supports_mid_convo_system_messages: false,
             supports_additional_tools: false,
             supports_tool_search: false,
@@ -52,6 +66,9 @@ impl Default for ConvertOptions {
             grammar_tool_input_properties: BTreeMap::new(),
             tool_options: ResponsesToolOptions::default(),
             configuration_update_effort: None,
+            effort_baseline_initial: false,
+            persistent: None,
+            harness_deadlines: false,
         }
     }
 }
@@ -150,17 +167,34 @@ pub(crate) fn convert_messages(
     messages: &[Message],
     options: &ConvertOptions,
 ) -> Result<Vec<Value>, String> {
-    let messages = resolve_transcript(messages.to_vec(), options.supports_mid_convo_system_messages);
+    convert_input(model, messages, options).map(|input| input.items)
+}
+
+/// [`convert_messages`] plus the request-level effort baseline.
+pub(crate) fn convert_input(
+    model: &Model,
+    messages: &[Message],
+    options: &ConvertOptions,
+) -> Result<ConvertedInput, String> {
+    let messages = resolve_transcript_view(messages.into(), options.supports_mid_convo_system_messages);
     let providers = options.tool_call_providers;
     let normalize = |id: &str, source: &AssistantMessage| normalize_tool_call_id(model, providers, id, source);
-    let transformed = transform_messages(&messages, model, &normalize);
+    let transformed = transformed_messages(&messages, model, &normalize);
     let support = options.tool_support();
     let folded = resolve_transcript_tools(&messages, support).folded_system_messages;
     let mut notices = ToolNotices::default();
     let mut system_index = 0;
     let developer = model.reasoning && compat_bool(model, "supportsDeveloperRole") != Some(false);
     let instruction_role = if developer { "developer" } else { "system" };
+    let wire = match options.persistent {
+        Some(PersistentWire::Hosted) => Some(PersistentWire::Hosted),
+        _ if options.harness_deadlines => Some(PersistentWire::Harness),
+        wire => wire,
+    };
+    let active = options.persistent.is_some();
+    let mut deadlines = wire.map(|wire| DeadlineItems::new(wire, &messages, &transformed, instruction_role, active));
     let mut items = Vec::new();
+    let mut efforts = EffortUpdates { baseline_initial: options.effort_baseline_initial, ..EffortUpdates::default() };
     let mut message_index = 0;
     for (source_index, message) in transformed.iter().enumerate() {
         let leading = source_index == 0 && matches!(message, Message::System(_));
@@ -172,30 +206,28 @@ pub(crate) fn convert_messages(
                     let seed = format!("system:{message_index}");
                     items.extend(tool_additions(system, &seed, support, instruction_role, options, &mut notices)?);
                 }
-                if !leading || options.include_system_prompt {
-                    let mut parts =
-                        vec![if leading { system_message_text(system) } else { render_system_message_update(system) }];
-                    if anchors {
-                        // A redefinition is a removal plus an addition of the same name; only true removals are announced.
-                        let added = system.tools_added.iter().flatten();
-                        let added: Vec<&str> = added.map(|tool| tool.name.as_str()).collect();
-                        let removed = system.tools_removed.iter().flatten().map(|tool| tool.name.as_str());
-                        let removed: Vec<&str> = removed.filter(|name| !added.contains(name)).collect();
-                        if !removed.is_empty() {
-                            parts.push(tool_removal_notice(&removed));
-                        }
-                        // Recorded after this message's additions, whose notice precedes this removal notice.
-                        for name in removed {
-                            if !notices.unavailable.iter().any(|known| known == name) {
-                                notices.unavailable.push(name.to_string());
-                            }
+                let mut parts =
+                    vec![if leading { system_message_text(system) } else { render_system_message_update(system) }];
+                if anchors {
+                    // A redefinition is a removal plus an addition of the same name; only true removals are announced.
+                    let added = system.tools_added.iter().flatten();
+                    let added: Vec<&str> = added.map(|tool| tool.name.as_str()).collect();
+                    let removed = system.tools_removed.iter().flatten().map(|tool| tool.name.as_str());
+                    let removed: Vec<&str> = removed.filter(|name| !added.contains(name)).collect();
+                    if !removed.is_empty() {
+                        parts.push(tool_removal_notice(&removed));
+                    }
+                    // Recorded after this message's additions, whose notice precedes this removal notice.
+                    for name in removed {
+                        if !notices.unavailable.iter().any(|known| known == name) {
+                            notices.unavailable.push(name.to_string());
                         }
                     }
-                    parts.retain(|part| !part.is_empty());
-                    let text = parts.join("\n\n");
-                    if !text.is_empty() {
-                        items.push(json!({"role": instruction_role, "content": text}));
-                    }
+                }
+                parts.retain(|part| !part.is_empty());
+                let text = parts.join("\n\n");
+                if !text.is_empty() {
+                    items.push(json!({"role": instruction_role, "content": text}));
                 }
             }
             Message::User(user) => {
@@ -204,6 +236,9 @@ pub(crate) fn convert_messages(
                     UserContent::Blocks(blocks) => blocks.iter().filter_map(input_part).collect(),
                 };
                 if content.is_empty() {
+                    // The turn's deadline still belongs after it.
+                    let next = transformed.get(source_index + 1);
+                    items.extend(deadlines.as_mut().and_then(|deadlines| deadlines.after(source_index, message, next)));
                     continue;
                 }
                 items.push(json!({"role": "user", "content": content}));
@@ -218,7 +253,7 @@ pub(crate) fn convert_messages(
                 if let (Some(_), true, Some(level)) =
                     (&options.configuration_update_effort, same_model, &assistant.provider_thinking_level)
                 {
-                    items.push(configuration_update(level));
+                    efforts.push(&mut items, level);
                 }
                 items.extend(output);
             }
@@ -235,18 +270,44 @@ pub(crate) fn convert_messages(
             }
             Message::Custom(_) => continue,
         }
+        if let Some(item) = deadlines
+            .as_mut()
+            .and_then(|deadlines| deadlines.after(source_index, message, transformed.get(source_index + 1)))
+        {
+            items.push(item);
+        }
         if !leading {
             message_index += 1;
         }
     }
     if let Some(effort) = &options.configuration_update_effort {
-        items.push(configuration_update(effort));
+        efforts.push(&mut items, effort);
     }
-    Ok(items)
+    Ok(ConvertedInput { items, request_effort_baseline: efforts.baseline })
 }
 
-fn configuration_update(effort: &str) -> Value {
-    json!({"type": "configuration_update", "reasoning": {"effort": effort}})
+/// Places `configuration_update` items, as upstream `pushConfigurationUpdate`.
+#[derive(Default)]
+struct EffortUpdates {
+    baseline_initial: bool,
+    baseline: Option<String>,
+    previous: Option<String>,
+}
+
+impl EffortUpdates {
+    fn push(&mut self, items: &mut Vec<Value>, effort: &str) {
+        if self.baseline_initial {
+            if self.previous.as_deref() == Some(effort) {
+                return;
+            }
+            self.previous = Some(effort.to_string());
+            if self.baseline.is_none() {
+                self.baseline = Some(effort.to_string());
+                return;
+            }
+        }
+        items.push(json!({"type": "configuration_update", "reasoning": {"effort": effort}}));
+    }
 }
 
 /// Items that declare the tools a system message adds, per the transport's `support`.
@@ -332,7 +393,11 @@ fn convert_assistant(
     for block in &assistant.content {
         match block {
             ContentBlock::Thinking { thinking_signature: Some(signature), .. } if !signature.is_empty() => {
-                if let Ok(item) = serde_json::from_str::<Value>(signature) {
+                // Timing items need the hosted clock, which only hosted persistent requests declare.
+                if let Ok(item) = serde_json::from_str::<Value>(signature)
+                    && (options.persistent == Some(PersistentWire::Hosted)
+                        || !item["type"].as_str().is_some_and(is_timing_item))
+                {
                     output.push(item);
                 }
             }
@@ -363,12 +428,17 @@ fn convert_assistant(
                 let call_id = parts.next().unwrap_or_default();
                 let custom = options.grammar_tool_input_properties.get(&call.name);
                 let prefix = if custom.is_some() { "ctc_" } else { "fc_" };
+                // OpenAI returns tool calls with status "completed". Without it a full resend after a
+                // Codex WebSocket continuation no longer matches, and GPT-6.2 drops the reasoning that
+                // follows (`prefix_mismatch`, #12367). Failed messages with unfinished calls are not replayed.
                 let mut item = match custom {
                     Some(property) => {
                         let input = grammar_tool_input(&call.name, &call.arguments, property)?;
-                        json!({"type": "custom_tool_call", "call_id": call_id, "name": call.name, "input": input})
+                        json!({"type": "custom_tool_call", "call_id": call_id, "name": call.name, "status": "completed", "input": input})
                     }
-                    None => json!({"type": "function_call", "call_id": call_id, "name": call.name}),
+                    None => {
+                        json!({"type": "function_call", "call_id": call_id, "name": call.name, "status": "completed"})
+                    }
                 };
                 if let Some(item_id) = parts.next().filter(|id| id.starts_with(prefix) && !different_model) {
                     item["id"] = json!(item_id);

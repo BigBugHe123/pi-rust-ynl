@@ -94,7 +94,7 @@
                   },
                   "thinkingLevelMap": {
                     "$ref": "#/$defs/ThinkingLevelMap",
-                    "description": "Provider value sent for each thinking level. null marks a level unsupported. Levels the model does not map use the provider's default value through high; xhigh and max are unsupported."
+                    "description": "Provider value sent for each thinking level. null marks a level unsupported. Levels the model does not map use the provider's default value through high; xhigh and max are unsupported. The modes ultra, ultracode, and persistent (pi-rust) take an effort level name as the effort they reason at, or null to turn them off; without an entry, pi-rust's own model tables decide."
                   },
                   "input": {
                     "type": "array",
@@ -218,7 +218,7 @@
                     },
                     "thinkingLevelMap": {
                       "$ref": "#/$defs/ThinkingLevelMap",
-                      "description": "Provider value sent for each thinking level. null marks a level unsupported. Levels the model does not map use the provider's default value through high; xhigh and max are unsupported."
+                      "description": "Provider value sent for each thinking level. null marks a level unsupported. Levels the model does not map use the provider's default value through high; xhigh and max are unsupported. The modes ultra, ultracode, and persistent (pi-rust) take an effort level name as the effort they reason at, or null to turn them off; without an entry, pi-rust's own model tables decide."
                     },
                     "input": {
                       "type": "array",
@@ -551,6 +551,14 @@
         "requiresAssistantAfterToolResult": {
           "type": "boolean",
           "description": "Whether a user message after tool results requires an assistant message in between. Default: auto-detected from URL."
+        },
+        "requiresToolsWithToolHistory": {
+          "type": "boolean",
+          "description": "Whether requests without tools must send \"tools\": [] when the conversation contains tool calls or tool results. Needed by some proxies in front of Anthropic, such as older LiteLLM versions. Default: false, the field is omitted."
+        },
+        "requiresNonNullAssistantContent": {
+          "type": "boolean",
+          "description": "Whether replayed assistant messages with no text (e.g. tool-call-only messages) must send \"\" instead of null content. Default: false."
         },
         "requiresThinkingAsText": {
           "type": "boolean",
@@ -1038,7 +1046,7 @@
         },
         "supportsMidConvoEffort": {
           "type": "boolean",
-          "description": "Whether thinking level changes are sent inside the conversation instead of changing the request's effort, so a change keeps the prompt cache. Used by the anthropic-messages and openai-responses APIs.",
+          "description": "Whether thinking level changes are sent inside the conversation instead of changing the request's effort, so a change keeps the prompt cache. Used by the anthropic-messages, openai-responses, and openai-codex-responses APIs.",
           "default": false
         },
         "supportsMaxOutputTokens": {
@@ -1107,6 +1115,11 @@
           },
           "maxItems": 3,
           "description": "Models Anthropic accepts for server-side refusal fallback, with local pricing metadata for returned fallback responses. When absent or empty, callers must omit fallbacks; Anthropic rejects the field for models with no permitted fallback targets."
+        },
+        "supportsReasoningReplay": {
+          "type": "boolean",
+          "description": "Whether the model accepts reasoning blocks from earlier assistant messages. When false, earlier reasoning is not sent back. The generated catalog disables this for Kimi K3 models, which fail on Converse when it is sent.",
+          "default": true
         },
         "imageInput": {
           "anyOf": [
@@ -1196,6 +1209,36 @@
           ]
         },
         "max": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ultra": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ultracode": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "persistent": {
           "anyOf": [
             {
               "type": "string"

@@ -8,7 +8,7 @@ use reqwest::header::HeaderMap;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-pub(crate) use super::transform::{split_error_tool_result_images, transform_messages};
+pub(crate) use super::transform::{split_error_tool_result_images, transform_messages, transformed_messages};
 use crate::registry::StreamOptions;
 pub(crate) use crate::request::HttpRequest;
 use crate::request::{SendOptions, apply_payload_hook, build_headers, provider_response, send_request};
@@ -79,7 +79,7 @@ pub(crate) fn spawn_provider_stream_with_fallback<H: SseHandler>(
     let mut handler = make_handler(sender.clone());
     let mut builder = MessageBuilder::new(model, sender);
     let (model, options) = (model.clone(), options.clone());
-    tokio::spawn(async move {
+    stream.with_producer(async move {
         let body = std::mem::take(&mut request.body);
         request.body = apply_payload_hook(body, options.on_payload.as_ref(), &model).await;
         let send = SendOptions {
@@ -115,8 +115,7 @@ pub(crate) fn spawn_provider_stream_with_fallback<H: SseHandler>(
             result = drive => result,
         };
         settle(builder, &handler, result, options.cancel.is_cancelled());
-    });
-    stream
+    })
 }
 
 type StreamEventHook<'a> = (&'a crate::registry::OnProviderStreamEventFn, &'a Model);

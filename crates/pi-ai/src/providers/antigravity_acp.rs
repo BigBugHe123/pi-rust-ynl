@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-pub(crate) use self::bridge::{BridgeTool, error_result};
+pub(crate) use self::bridge::{BridgeTool, error_result, exposed_name};
 use self::controls::{ensure, is_current, slot};
 use self::runtime::{Runtime, rpc};
 use crate::providers::acp;
@@ -194,10 +194,8 @@ async fn run(
             false => unresolved = true,
         }
     }
-    if unresolved {
-        if let Some(old) = state.runtime.take() {
-            old.shutdown().await;
-        }
+    if unresolved && let Some(old) = state.runtime.take() {
+        old.shutdown().await;
     }
     ensure(&mut state, session_shape(context), Some(messages.len())).await?;
     let runtime = state.runtime.as_mut().expect("ensured above");
@@ -218,12 +216,12 @@ async fn run(
     }
     out.start();
     let result = drive(out, runtime, messages.len(), &model.cost, &options.cancel).await;
-    if result.is_err() {
-        if let Some(mut runtime) = state.runtime.take() {
-            runtime.connection.notify("session/cancel", json!({"sessionId": runtime.session_id}));
-            resolve_parked(&mut runtime, &[]);
-            runtime.shutdown().await;
-        }
+    if result.is_err()
+        && let Some(mut runtime) = state.runtime.take()
+    {
+        runtime.connection.notify("session/cancel", json!({"sessionId": runtime.session_id}));
+        resolve_parked(&mut runtime, &[]);
+        runtime.shutdown().await;
     }
     result
 }
@@ -265,6 +263,10 @@ async fn drive(
                 return Ok(StopReason::ToolUse);
             }
             reply = &mut prompt => {
+                // The reader queues updates before the reply, but they can land after this select polled `incoming`.
+                while let Ok(event) = incoming.try_recv() {
+                    handle(out, runtime, &connection, event);
+                }
                 let reply = reply.map_err(|_| "Antigravity ACP prompt ended".to_string())?.map_err(rpc)?;
                 runtime.seen = total;
                 return finish(out, runtime, &reply, cost);

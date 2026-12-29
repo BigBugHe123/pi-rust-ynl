@@ -7,7 +7,10 @@ use pi_ai::{ContentBlock, Message, ThinkingLevel, UserContent};
 use serde_json::Value;
 
 use super::entry::{ContextReplacement, Entry, EntryData};
-use crate::messages::{create_branch_summary_message, create_compaction_summary_message, create_custom_message};
+use super::retained_requests;
+use crate::messages::{
+    RETAINED_USER_MESSAGES, create_branch_summary_message, create_compaction_summary_message, create_custom_message,
+};
 
 /// Which entry a path ends at.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -106,19 +109,22 @@ pub fn build_context_entries<'a>(entries: &'a [Entry], leaf: Leaf<'_>) -> Vec<&'
 }
 
 pub(crate) fn context_entries_of_path(path: Vec<&Entry>) -> Vec<&Entry> {
-    let Some(compaction_index) = path.iter().rposition(|entry| entry.compaction().is_some()) else { return path };
-    let compaction = path[compaction_index];
-    let first_kept = compaction.compaction().map(|data| data.first_kept_entry_id.as_str()).unwrap_or_default();
+    split_context(path).1
+}
+
+/// The prefix replaced by the latest summary and the entries still in context.
+fn split_context(mut path: Vec<&Entry>) -> (Vec<&Entry>, Vec<&Entry>) {
+    let Some(index) = path.iter().rposition(|entry| entry.compaction().is_some()) else {
+        return (Vec::new(), path);
+    };
+    let compaction = path[index];
+    let first_kept = &compaction.compaction().unwrap().first_kept_entry_id;
+    let cut = path[..index].iter().position(|entry| entry.id() == first_kept).unwrap_or(index);
     let mut selected = vec![compaction];
-    let mut found = false;
-    for entry in &path[..compaction_index] {
-        found |= entry.id() == first_kept;
-        if found && !entry.is_message_role("system") {
-            selected.push(entry);
-        }
-    }
-    selected.extend(&path[compaction_index + 1..]);
-    selected
+    selected.extend(path[cut..index].iter().copied().filter(|entry| !entry.is_message_role("system")));
+    selected.extend_from_slice(&path[index + 1..]);
+    path.truncate(cut);
+    (path, selected)
 }
 
 /// Messages one entry contributes to context, before context edits.
@@ -151,20 +157,21 @@ fn block_content(content: &Value) -> Vec<ContentBlock> {
     }
 }
 
+impl ContextReplacement {
+    pub(super) fn user_content(&self) -> UserContent {
+        serde_json::from_value(self.content.clone()).unwrap_or(UserContent::Blocks(Vec::new()))
+    }
+}
+
 fn replace_content(message: Message, replacement: &ContextReplacement) -> Message {
     match message {
         Message::User(mut user) => {
-            user.content =
-                serde_json::from_value(replacement.content.clone()).unwrap_or(UserContent::Blocks(Vec::new()));
+            user.content = replacement.user_content();
             Message::User(user)
         }
         Message::Assistant(mut assistant) => {
             assistant.content = block_content(&replacement.content);
             Message::Assistant(assistant)
-        }
-        Message::ToolResult(mut result) => {
-            result.content = block_content(&replacement.content);
-            Message::ToolResult(result)
         }
         Message::Custom(mut custom) if custom.role == "custom" => {
             custom.fields.insert("content".into(), replacement.content.clone());
@@ -174,28 +181,39 @@ fn replace_content(message: Message, replacement: &ContextReplacement) -> Messag
     }
 }
 
-fn project_entry(entry: &Entry, edit: Option<&Entry>) -> Vec<Message> {
-    let messages = session_entry_to_context_messages(entry);
-    let Some(EntryData::ContextEdit { replacement, .. }) = edit.map(Entry::data) else { return messages };
+pub(crate) fn project_entry(entry: &Entry, edit: Option<&Entry>) -> Vec<Message> {
+    let Some(EntryData::ContextEdit { replacement, .. }) = edit.map(Entry::data) else {
+        return session_entry_to_context_messages(entry);
+    };
     let Some(replacement) = replacement else { return Vec::new() };
-    messages.into_iter().map(|message| replace_content(message, replacement)).collect()
+    if let Some(Message::ToolResult(result)) = entry.message() {
+        // A replacement can stand in for a large file. Never copy the discarded content.
+        return vec![Message::ToolResult(pi_ai::ToolResultMessage {
+            content: block_content(&replacement.content),
+            tool_call_id: result.tool_call_id.clone(),
+            tool_name: result.tool_name.clone(),
+            details: result.details.clone(),
+            usage: result.usage,
+            nested_calls: result.nested_calls.clone(),
+            ..*result
+        })];
+    }
+    session_entry_to_context_messages(entry).into_iter().map(|message| replace_content(message, replacement)).collect()
 }
 
 /// Model and thinking level from the whole path, as upstream `getSessionContextSettings`.
 pub fn context_settings(path: &[&Entry]) -> (Option<(String, String)>, Option<ThinkingLevel>) {
-    let (mut model, mut thinking_level) = (None, None);
-    for entry in path {
-        match entry.data() {
-            EntryData::ThinkingLevelChange { thinking_level: level } => {
-                thinking_level = level.parse::<ThinkingLevel>().ok().or(thinking_level);
-            }
-            EntryData::ModelChange { provider, model_id } => model = Some((provider.clone(), model_id.clone())),
-            EntryData::Message(Message::Assistant(assistant)) => {
-                model = Some((assistant.provider.clone(), assistant.model.clone()));
-            }
-            _ => {}
+    let model = path.iter().rev().find_map(|entry| match entry.metadata_view()? {
+        EntryData::ModelChange { provider, model_id } => Some((provider.clone(), model_id.clone())),
+        EntryData::Message(Message::Assistant(assistant)) => {
+            Some((assistant.provider.clone(), assistant.model.clone()))
         }
-    }
+        _ => None,
+    });
+    let thinking_level = path.iter().rev().find_map(|entry| match entry.metadata_view()? {
+        EntryData::ThinkingLevelChange { thinking_level } => thinking_level.parse().ok(),
+        _ => None,
+    });
     (model, thinking_level)
 }
 
@@ -217,16 +235,29 @@ pub(crate) fn project_path(path: Vec<&Entry>) -> SessionProjection<'_> {
     SessionProjection { entries, messages, model, thinking_level }
 }
 
-/// The projected entries of `path` without copies of unedited messages: `None` stands for the
-/// entry's own message, all that an unedited `message` entry contributes.
-pub(crate) fn project_path_shared(path: Vec<&Entry>) -> Vec<(&Entry, Option<Vec<Message>>)> {
-    let selected = context_entries_of_path(path);
+/// `None` stands for the entry's own unedited message.
+pub(crate) type SharedEntry<'a> = (&'a Entry, Option<Vec<Message>>);
+
+pub(crate) fn shared_messages<'a>((source, projected): &'a SharedEntry<'_>) -> &'a [Message] {
+    projected.as_deref().unwrap_or_else(|| source.message().map_or(&[], std::slice::from_ref))
+}
+
+/// Replay only system messages, without materializing the rest of the transcript.
+pub(crate) fn shared_system_message(projection: &[SharedEntry<'_>]) -> Option<pi_ai::SystemMessage> {
+    let systems: Vec<_> =
+        projection.iter().flat_map(shared_messages).filter(|m| matches!(m, Message::System(_))).cloned().collect();
+    pi_ai::transcript::current_system_message(&systems)
+}
+
+/// Project `path` without copying unedited messages.
+pub(crate) fn project_path_shared(path: Vec<&Entry>) -> Vec<SharedEntry<'_>> {
     let mut edits: HashMap<&str, &Entry> = HashMap::new();
-    for entry in &selected {
-        if let EntryData::ContextEdit { target_id, .. } = entry.data() {
+    for entry in &path {
+        if let Some(EntryData::ContextEdit { target_id, .. }) = entry.metadata_view() {
             edits.insert(target_id.as_str(), entry);
         }
     }
+    let (history, selected) = split_context(path);
     selected
         .iter()
         .enumerate()
@@ -238,7 +269,14 @@ pub(crate) fn project_path_shared(path: Vec<&Entry>) -> Vec<(&Entry, Option<Vec<
             } else if edit.is_none() && matches!(entry.data(), EntryData::Message(_)) {
                 None
             } else {
-                Some(project_entry(entry, edit))
+                let mut messages = project_entry(entry, edit);
+                if let Some(compaction) = entry.compaction()
+                    && let Some(Message::Custom(summary)) = messages.last_mut()
+                    && let Some(requests) = retained_requests::build(&history, &edits, compaction.tokens_before)
+                {
+                    summary.fields.insert(RETAINED_USER_MESSAGES.into(), Value::String(requests));
+                }
+                Some(messages)
             };
             (*entry, messages)
         })
@@ -247,5 +285,19 @@ pub(crate) fn project_path_shared(path: Vec<&Entry>) -> Vec<(&Entry, Option<Vec<
 
 /// The finalized model context for `leaf`.
 pub fn build_session_context(entries: &[Entry], leaf: Leaf<'_>) -> SessionContext {
-    build_session_projection(entries, leaf).into_context()
+    context_of_path(build_session_path(entries, leaf))
+}
+
+/// The finalized model context of `path`. Unlike [`project_path`], it copies each message once.
+pub(crate) fn context_of_path(path: Vec<&Entry>) -> SessionContext {
+    let (model, thinking_level) = context_settings(&path);
+    let projection = project_path_shared(path);
+    let mut messages = Vec::with_capacity(projection.iter().map(|entry| shared_messages(entry).len()).sum());
+    for (source, projected) in projection {
+        match projected {
+            Some(owned) => messages.extend(owned),
+            None => messages.extend(source.message().cloned()),
+        }
+    }
+    SessionContext { messages, model, thinking_level }
 }

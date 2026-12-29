@@ -3,24 +3,46 @@
 
 use std::time::Instant;
 
-use crate::stream::{AssistantMessageEvent, EventSender};
-use crate::types::{AssistantMessage, ContentBlock, Model, StopReason};
+use crate::stream::{AssistantMessageEvent, DeltaQueue, EventSender, OpenBlock, Partial};
+use crate::types::{AssistantMessage, ContentBlock, Model, StopReason, Usage};
 
 pub(crate) struct Emitter {
     sender: EventSender,
-    pub message: AssistantMessage,
+    message: AssistantMessage,
+    deltas: DeltaQueue,
     started: Instant,
     finished: bool,
 }
 
 impl Emitter {
     pub fn new(model: &Model, sender: EventSender) -> Self {
-        Self { sender, message: AssistantMessage::empty(model), started: Instant::now(), finished: false }
+        Self {
+            sender,
+            message: AssistantMessage::empty(model),
+            deltas: DeltaQueue::default(),
+            started: Instant::now(),
+            finished: false,
+        }
+    }
+
+    pub fn message(&self) -> &AssistantMessage {
+        &self.message
+    }
+
+    pub fn message_mut(&mut self) -> &mut AssistantMessage {
+        // An arbitrary edit can change content, so subsequent deltas need a new run.
+        self.deltas = DeltaQueue::default();
+        &mut self.message
+    }
+
+    /// Usage arrives with most chunks; it is outside the content, so the run continues.
+    pub fn set_usage(&mut self, usage: Usage) {
+        self.message.usage = usage;
     }
 
     /// Push an event built from a snapshot of the current message.
-    pub fn emit(&self, event: impl FnOnce(AssistantMessage) -> AssistantMessageEvent) {
-        self.sender.push(event(self.message.clone()));
+    pub fn emit(&self, event: impl FnOnce(Partial) -> AssistantMessageEvent) {
+        self.sender.push(event(Partial::new(self.message.clone())));
     }
 
     pub fn start(&self) {
@@ -29,6 +51,7 @@ impl Emitter {
 
     /// Append `block` and emit its start event; returns the content index.
     pub fn open(&mut self, block: ContentBlock) -> usize {
+        self.deltas = DeltaQueue::default();
         self.message.content.push(block);
         let content_index = self.message.content.len() - 1;
         match &self.message.content[content_index] {
@@ -41,6 +64,22 @@ impl Emitter {
             _ => self.emit(|partial| AssistantMessageEvent::TextStart { content_index, partial }),
         }
         content_index
+    }
+
+    /// A signed text or thinking fragment at a provider-selected index.
+    pub fn append(&mut self, index: usize, delta: &str, signature: Option<&str>) {
+        let (block, previous) = match &mut self.message.content[index] {
+            ContentBlock::Thinking { thinking_signature, .. } => (OpenBlock::Thinking(index), thinking_signature),
+            ContentBlock::Text { text_signature, .. } => (OpenBlock::Text(index), text_signature),
+            _ => return,
+        };
+        if let Some(signature) = signature
+            && previous.as_deref() != Some(signature)
+        {
+            *previous = Some(signature.to_owned());
+            self.deltas = DeltaQueue::default();
+        }
+        self.deltas.append(&mut self.message, &self.sender, block, delta);
     }
 
     /// Emit the end event of the text or thinking block at `content_index`.
@@ -84,5 +123,56 @@ impl Drop for Emitter {
             let error = self.message.clone();
             self.sender.push(AssistantMessageEvent::Error { reason: StopReason::Error, error });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::StreamExt;
+
+    use super::*;
+    use crate::stream::event_channel;
+
+    fn model() -> Model {
+        Model { id: "m".into(), api: "faux".into(), provider: "faux".into(), ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn delayed_reader_sees_the_exact_partial_at_each_delta() {
+        let (sender, stream) = event_channel();
+        let mut out = Emitter::new(&model(), sender);
+        let mut expected = Vec::new();
+        out.start();
+        let thinking =
+            out.open(ContentBlock::Thinking { thinking: String::new(), thinking_signature: None, redacted: false });
+        out.append(thinking, "π", Some("sig"));
+        expected.push(out.message().clone());
+        out.set_usage(Usage { output: 1, ..Usage::default() });
+        out.append(thinking, "?", None);
+        expected.push(out.message().clone());
+        out.close(thinking);
+        let text = out.open(ContentBlock::text(""));
+        out.append(text, "a", None);
+        expected.push(out.message().clone());
+        out.message_mut().response_id = Some("changed".into());
+        out.append(text, "🦀", None);
+        expected.push(out.message().clone());
+        out.message_mut().content[text] = ContentBlock::text("replacement");
+        out.append(text, "!", None);
+        expected.push(out.message().clone());
+        out.close(text);
+        out.finish(StopReason::Stop, None);
+
+        let actual: Vec<_> = stream
+            .collect::<Vec<_>>()
+            .await
+            .into_iter()
+            .filter_map(|event| match event {
+                AssistantMessageEvent::TextDelta { partial, .. }
+                | AssistantMessageEvent::ThinkingDelta { partial, .. } => Some(partial),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(actual, expected);
     }
 }

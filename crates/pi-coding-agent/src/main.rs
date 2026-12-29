@@ -8,10 +8,10 @@ use pi_coding_agent::acp::{AcpModeOptions, run_acp_mode};
 use pi_coding_agent::agent_session::auth::configure_http_from_settings;
 use pi_coding_agent::agent_session::{BUILTIN_EXTENSIONS, DiagnosticLevel, RuntimeDiagnostic};
 use pi_coding_agent::app::{
-    AppOptions, create_app_runtime, format_no_models_available_message, package_trust_extensions,
+    AppOptions, TrustPassSlot, create_app_runtime, format_no_models_available_message, package_trust_extensions,
 };
 use pi_coding_agent::auth_cli::run_auth_command;
-use pi_coding_agent::cli::help_text_with_flags;
+use pi_coding_agent::cli::help_text_with_extensions;
 use pi_coding_agent::cli::{Args, CommandOutput, OutputMode, normalize_session_name, parse_args};
 use pi_coding_agent::completion::run_completion_command;
 use pi_coding_agent::config::{agent_dir, env_flag, expand_tilde};
@@ -24,10 +24,11 @@ use pi_coding_agent::extension_ui::ExtensionMode;
 use pi_coding_agent::extensions::rpc::ExtensionRpcHost;
 use pi_coding_agent::files::process_cli_file_args;
 use pi_coding_agent::interactive::startup_ui::startup_project_trust;
-use pi_coding_agent::interactive::{InteractiveOptions, run_interactive};
+use pi_coding_agent::interactive::{InteractiveOptions, InteractiveStartup};
 use pi_coding_agent::interactive_components::first_time_setup::should_run_first_time_setup;
 use pi_coding_agent::mcp_cli::run_mcp_cli;
 use pi_coding_agent::output_schema::OutputSchema;
+use pi_coding_agent::packages::cli_commands::{extension_commands, run_extension_command, run_extension_flag};
 use pi_coding_agent::packages::{PackageCommandOptions, run_config_command, run_package_command};
 use pi_coding_agent::print_mode::run_print_mode;
 use pi_coding_agent::rpc::{RpcModeOptions, run_rpc_mode};
@@ -42,6 +43,11 @@ use pi_coding_agent::startup::{
     startup_benchmark_enabled, startup_changelog_once,
 };
 use pi_coding_agent::startup_dialogs::{self as dialogs, SessionPick};
+
+// musl's malloc maps and unmaps large blocks on every allocation and takes a global lock.
+#[cfg(target_env = "musl")]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AppMode {
@@ -324,6 +330,14 @@ async fn run(raw: Vec<String>) -> anyhow::Result<i32> {
     if pi_coding_agent::experimental::process::run_internal_process_from_env(&raw).await? {
         return Ok(0);
     }
+    // Before anything reads the agent directory, and before subcommands, so `pi --agent-dir D install` works.
+    let raw = match pi_coding_agent::config::apply_agent_dir_arg(&raw) {
+        Ok(raw) => raw,
+        Err(message) => {
+            eprintln!("Error: {message}");
+            return Ok(1);
+        }
+    };
     if let Some(code) = pi_coding_agent::experimental::entry::run_experimental_entry(&raw).await {
         return Ok(code);
     }
@@ -351,6 +365,9 @@ async fn start(raw: Vec<String>) -> anyhow::Result<i32> {
         set_child_process_env("PI_SKIP_VERSION_CHECK", "1");
     }
     let agent_dir = agent_dir();
+    if let Some(code) = run_extension_command(&raw, &agent_dir) {
+        return Ok(code);
+    }
     if let Some(output) = run_completion_command(&raw, &agent_dir) {
         return Ok(print_output(output));
     }
@@ -398,9 +415,16 @@ async fn start(raw: Vec<String>) -> anyhow::Result<i32> {
         }
         return Ok(1);
     }
+    // `--version` and `--help` stay pi's: a host such as Paseo adds `--version` to its start command.
+    if !args.version
+        && !args.help
+        && let Some(code) = run_extension_flag(&raw, &args.unknown_flags, &agent_dir)
+    {
+        return Ok(code);
+    }
     time("parseArgs");
     if args.version {
-        println!("{}", env!("CARGO_PKG_VERSION"));
+        println!("{}", pi_coding_agent::platform::reported_version());
         return Ok(0);
     }
     let startup_settings = SettingsManager::create(
@@ -428,7 +452,8 @@ async fn start(raw: Vec<String>) -> anyhow::Result<i32> {
         args.mode = None;
     }
     let acp = args.mode == Some(OutputMode::Acp);
-    let mut mode = app_mode(&args, std::io::stdin().is_terminal(), std::io::stdout().is_terminal());
+    // Fills the stdin tty cache in pi-js before any stdin reader starts; see `pi_js::runtime::stdin_is_tty`.
+    let mut mode = app_mode(&args, pi_js::runtime::stdin_is_tty(), std::io::stdout().is_terminal());
     if mode != AppMode::Interactive && !acp && !is_plain_runtime_metadata_command(&args) {
         take_over_stdout()?;
     }
@@ -442,7 +467,7 @@ async fn start(raw: Vec<String>) -> anyhow::Result<i32> {
     if args.help {
         let options = AppOptions { oauth: Some(oauth_lookup()), ..AppOptions::from_args(&args, &cwd, &agent_dir) };
         let flags = pi_coding_agent::app::extension_help_flags(&options, &cwd).await;
-        say_stdout(&help_text_with_flags(&flags));
+        say_stdout(&help_text_with_extensions(&flags, &extension_commands(&agent_dir)));
         return Ok(0);
     }
     if let Some(search) = &args.list_models {
@@ -510,32 +535,54 @@ async fn start(raw: Vec<String>) -> anyhow::Result<i32> {
     let mut trust_diagnostics = Vec::new();
     let home = pi_coding_agent::config::home_dir();
     let auto_trust_cwd = auto_trust_on_reload_cwd(session_manager.cwd(), args.project_trust_override, &home);
+    let early_editor = interactive
+        && std::io::stdout().is_terminal()
+        && migrations.deprecation_warnings.is_empty()
+        && !startup_benchmark_enabled();
+    let mut startup = InteractiveStartup::default();
+    if mode == AppMode::Interactive {
+        // The trust pass can load extensions that cache the app keybindings.
+        pi_coding_agent::keybindings::KeybindingsManager::create(&agent_dir).install();
+    }
     if interactive {
         let session_cwd = session_manager.cwd().to_path_buf();
         let local = tokio::task::LocalSet::new();
-        let (trusted, diagnostics) = local.run_until(startup_project_trust(&options, &session_cwd, settings)).await;
+        let trust = local.run_until(startup_project_trust(&options, &session_cwd, settings));
+        let (trusted, diagnostics, pass) = if early_editor { startup.capture_output(trust).await } else { trust.await };
         trust_diagnostics = diagnostics;
+        options.startup_trust_pass = TrustPassSlot::new(pass);
         if let Some(trusted) = trusted {
             options.project_trust_decisions.push((session_cwd, trusted));
         }
     }
     time("createRuntime");
-    let runtime = create_app_runtime(options, session_manager).await?;
-    let session = runtime.session();
-    time("createAgentSessionRuntime");
-    crash_context.set_session_file(session.session_file().as_deref());
-    configure_http_from_settings(session.settings());
-    let mut stdin_content = None;
-    if mode != AppMode::Rpc && !std::io::stdin().is_terminal() {
-        let mut piped = String::new();
-        std::io::stdin().read_to_string(&mut piped)?;
-        stdin_content = Some(piped.trim().to_string()).filter(|text| !text.is_empty());
-        if stdin_content.is_some() && mode == AppMode::Interactive {
-            mode = AppMode::Print;
+    let (runtime, files, stdin_content) = if early_editor {
+        let Some((runtime, files)) =
+            startup.create_runtime(options, session_manager, args.tui_mode, args.file_args, &cwd).await?
+        else {
+            return Ok(0);
+        };
+        (runtime, files, None)
+    } else {
+        let runtime = create_app_runtime(options, session_manager).await?;
+        time("createAgentSessionRuntime");
+        let mut stdin_content = None;
+        if mode != AppMode::Rpc && !std::io::stdin().is_terminal() {
+            let mut piped = String::new();
+            std::io::stdin().read_to_string(&mut piped)?;
+            stdin_content = Some(piped.trim().to_string()).filter(|text| !text.is_empty());
+            if stdin_content.is_some() && mode == AppMode::Interactive {
+                mode = AppMode::Print;
+            }
         }
+        time("readPipedStdin");
+        (runtime, process_cli_file_args(&args.file_args, &cwd)?, stdin_content)
+    };
+    {
+        let session = runtime.session();
+        crash_context.set_session_file(session.session_file().as_deref());
+        configure_http_from_settings(session.settings());
     }
-    time("readPipedStdin");
-    let files = process_cli_file_args(&args.file_args, &cwd)?;
     time("prepareInitialMessage");
     let mut parts: Vec<String> = stdin_content.into_iter().collect();
     if !files.text.is_empty() {
@@ -555,6 +602,9 @@ async fn start(raw: Vec<String>) -> anyhow::Result<i32> {
     let runtime_diagnostics: Vec<RuntimeDiagnostic> =
         runtime.diagnostics().into_iter().filter(|diagnostic| !startup_diagnostics.contains(diagnostic)).collect();
     let has_errors = runtime_diagnostics.iter().any(|diagnostic| diagnostic.level == DiagnosticLevel::Error);
+    if has_errors {
+        drop(std::mem::take(&mut startup));
+    }
     if mode != AppMode::Interactive || has_errors {
         report(&startup_diagnostics);
         report(&runtime_diagnostics);
@@ -567,7 +617,7 @@ async fn start(raw: Vec<String>) -> anyhow::Result<i32> {
         return Ok(1);
     }
     time("createAgentSession");
-    if mode != AppMode::Interactive && session.model().is_none() {
+    if mode != AppMode::Interactive && runtime.session().model().is_none() {
         eprintln!("Error: {}", format_no_models_available_message());
         runtime.dispose().await;
         return Ok(1);
@@ -577,7 +627,7 @@ async fn start(raw: Vec<String>) -> anyhow::Result<i32> {
         AppMode::Rpc => {
             print_timings();
             // Upstream refreshes catalogs in the background for RPC; interactive mode starts its own refresh.
-            session.model_runtime().refresh_in_background();
+            runtime.session().model_runtime().refresh_in_background();
             let options =
                 RpcModeOptions { extension_host: Some(ExtensionRpcHost::shared()), ..RpcModeOptions::default() };
             Ok(run_rpc_mode(Arc::new(runtime), options).await)
@@ -589,8 +639,10 @@ async fn start(raw: Vec<String>) -> anyhow::Result<i32> {
             Ok(run_print_mode(&runtime, output, initial_message, files.images, args.messages, output_schema).await)
         }
         _ => {
+            let session = runtime.session();
             session.model_runtime().refresh_in_background();
-            let changelog = startup_changelog_once(session.settings(), !session.messages().is_empty());
+            let has_messages = session.with_state(|state| !state.messages.is_empty());
+            let changelog = startup_changelog_once(session.settings(), has_messages);
             let mut diagnostics = startup_diagnostics;
             diagnostics.extend(trust_diagnostics);
             diagnostics.extend(runtime_diagnostics);
@@ -616,8 +668,7 @@ async fn start(raw: Vec<String>) -> anyhow::Result<i32> {
                 run_startup_benchmark(Arc::new(runtime), options).await?;
                 return Ok(0);
             }
-            print_timings();
-            if let Err(error) = run_interactive(Arc::new(runtime), options).await {
+            if let Err(error) = startup.run(Arc::new(runtime), options).await {
                 if error.is::<pi_coding_agent::interactive::FatalErrorReported>() {
                     return Ok(1);
                 }
@@ -637,7 +688,28 @@ async fn start(raw: Vec<String>) -> anyhow::Result<i32> {
 /// only 1 MiB, which deep debug-build futures overflow.
 const STACK_SIZE: usize = 8 * 1024 * 1024;
 
+/// Grow the file descriptor table while this process still has one thread. Linux grows the full
+/// table of a process with several threads only after an RCU grace period, so the thread that
+/// opens the 65th, 129th, ... descriptor (the pipes of parallel tool processes, sockets) stalls
+/// for tens of milliseconds. Grown now, to 1024 slots or the soft limit, it costs microseconds and
+/// a few KiB. Closing the probe keeps the table's size.
+#[cfg(target_os = "linux")]
+fn reserve_descriptor_table() {
+    const SLOTS: u64 = 1024;
+    let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile).current.unwrap_or(SLOTS);
+    let Ok(highest) = i32::try_from(limit.min(SLOTS).saturating_sub(1)) else { return };
+    if highest < 64 {
+        return;
+    }
+    if let Ok(null) = std::fs::File::open("/dev/null") {
+        // The lowest free descriptor at or above `highest`, which grows the table to hold it.
+        drop(rustix::io::fcntl_dupfd_cloexec(&null, highest));
+    }
+}
+
 fn main() {
+    #[cfg(target_os = "linux")]
+    reserve_descriptor_table();
     // child_process.fork in an extension starts this binary to run a script like node.
     if let Some(code) = pi_js::runner::child_main() {
         std::process::exit(code);
@@ -654,12 +726,19 @@ fn main() {
                 }
             }
         }
+        pi_agent::loop_runtime::set_thread_stack_size(STACK_SIZE);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_stack_size(STACK_SIZE)
             .build()
             .expect("tokio runtime");
-        let code = match runtime.block_on(run(raw)) {
+        let run = async {
+            let code = run(raw).await;
+            // An aborted background response sends its cancel request before the process exits.
+            pi_ai::settle_background_responses(std::time::Duration::from_secs(15)).await;
+            code
+        };
+        let code = match runtime.block_on(run) {
             Ok(code) => code,
             Err(error) => {
                 eprintln!("Error: {error:#}");
@@ -668,16 +747,38 @@ fn main() {
         };
         // `exit` runs no destructors, so a TUI that was never stopped needs its terminal modes reset here.
         pi_tui::restore_terminals_on_exit();
-        std::process::exit(code);
+        if code == 0
+            && let Some(next) = pi_coding_agent::platform::process::take_next()
+        {
+            pi_coding_agent::signals::exit_into(&next);
+        }
+        pi_coding_agent::signals::exit_process(code);
     });
     // The driver exits the process itself; reaching here means it panicked.
     let _ = driver.expect("spawn the main thread").join();
-    std::process::exit(101);
+    pi_coding_agent::signals::exit_process(101);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reserving_grows_the_descriptor_table_and_leaves_no_descriptor_open() {
+        let open = || std::fs::read_dir("/proc/self/fd").unwrap().count();
+        let slots = || {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let line = status.lines().find_map(|line| line.strip_prefix("FDSize:")).unwrap();
+            line.trim().parse::<u64>().unwrap()
+        };
+        let before = open();
+        reserve_descriptor_table();
+        let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile).current.unwrap_or(1024);
+        assert!(slots() >= limit.min(1024), "{} slots", slots());
+        // Other tests' threads may open descriptors meanwhile; a leak would show as two more.
+        assert!(open() < before + 2);
+    }
 
     #[test]
     fn reports_a_deleted_startup_directory() {

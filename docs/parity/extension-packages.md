@@ -20,16 +20,18 @@ Before this audit, 50 of the 70 packages behaved as in upstream pi. These change
 | pi-deferred-context-engine | Its `prepareLoadout` hook could not read the tools: errors at startup and a deadlock on the JavaScript thread. | Run the hooks before each request, outside the session locks. |
 | pi-provider-litellm | `VERSION` was the pi-rust version, so its upstream version check failed. | Report the upstream parity version; add `PI_RUST_VERSION`. |
 
-Now 59 of 70 behave as in upstream pi. The other 11:
+In that audit, 59 of 70 behaved as in upstream pi. The other 11:
 
 | Package | Difference |
 | --- | --- |
 | pi-deltabox, @ff-labs/pi-fff, @onkernel/browser-loop | They load native addons (`process.dlopen`, `ffi-rs`, `sharp`). Use `--extension-runtime auto` or `node`. |
-| pi-context-view | It imports the cache warming exports of `@earendil-works/pi-ai`, ported on the `parity/lane-ai` branch. |
+| pi-context-view | It needed `CACHE_WARMING_MAX_IDLE_AGE_MS` from `@earendil-works/pi-ai`. The SDK now exports the same 30-minute limit as the Rust cache warmer. |
 | @explyt/ai-agent | It fails on upstream pi too: it imports `@earendil-works/pi-ai` subpaths that the package does not export. On pi-rust it also needs `module.stripTypeScriptTypes`. |
-| billion-context, pi-harness-runtime | pi-js prints the `node:sqlite` and `punycode` warnings of Node 22. Upstream ran on Node 24, which does not print them. |
+| billion-context, pi-harness-runtime | pi-js printed the Node 22 `node:sqlite` and `punycode` warnings. Since [#397](https://github.com/yannelli/pi-rust/pull/397), the extension host silences process warnings as upstream does. |
 | pi-mcp-adapter, pi-mcp-extension, gentle-pi | They replace the built-in `/mcp` or `codemode`. The warning has different words, and `pi.getCommands()` lists the built-in `/mcp` only in upstream. |
 | @plannotator/pi-extension | It warns about the Node version, which is `v22.12.0` in pi-js. |
+
+In a follow-up check for [#395](https://github.com/yannelli/pi-rust/issues/395), `pi-context-view` 0.10.0 and `pi-claude-marketplace` 0.24.0 loaded together on QuickJS and Node. RPC `get_commands` listed `/context` and `/claude:plugin` with their npm packages as the source. Marketplace uses `Intl.ListFormat` to list tool names.
 
 ### Repeat the comparison
 
@@ -103,6 +105,18 @@ The checks used temporary homes and agent directories. The five terminal checks 
 | AgentFS could load on Node but failed when it tried to supply its own filesystem operations to the read, write and edit tools. | Pass the callbacks to the existing Rust tool implementations. File content and mutations go through the extension's filesystem. |
 
 The CLI also loaded `-e npm:@narumitw/pi-goal@0.55.3` into a fresh temporary package directory. A second run with `--offline` reused that installation. Both runs registered the published entry point and returned the expected response to `/goal status`.
+
+### Subagent jobs
+
+pi-subagents starts each child job with the Pi core named in its `package.json`, which pi-rust does not have. Since 4.3.1 it runs the child with the executable set in `piExecutablePath` in the user `pi-subagents.json` instead ([narumiruna/pi-extensions#2236](https://github.com/narumiruna/pi-extensions/issues/2236)). Use the absolute path of the pi-rust binary:
+
+```json
+{ "piExecutablePath": { "linux": "/home/user/.local/bin/pi" } }
+```
+
+On December 14, 2026, pi-subagents 4.3.1 on the v0.12.51 `aarch64-unknown-linux-musl` release, with that path set to the same binary, started a child job through `subagent_spawn`, and `subagent_wait` returned the child's reply. A loopback model fixture answered both processes.
+
+[pi-subagents](https://github.com/nicobailon/pi-subagents) (the npm `pi-subagents` package) runs background jobs in pi-rust since its 0.91.0 release ([nicobailon/pi-subagents#3487](https://github.com/nicobailon/pi-subagents/issues/3487)). The job builds its child session with the SDK's `DefaultResourceLoader`, so it needs v0.12.75 or later: [#422](https://github.com/yannelli/pi-rust/pull/422) and [#426](https://github.com/yannelli/pi-rust/pull/426) give its `DefaultResourceLoader` an extension runtime without extensions and with file extensions. On December 21, 2026, pi-subagents 0.91.0 on the v0.12.75 `aarch64-unknown-linux-musl` release started a `delegate` child through `subagent` with `async: true`, and the parent received the child's reply. A loopback model fixture answered the parent and the child, in a container without network access.
 
 ### Windows checks
 

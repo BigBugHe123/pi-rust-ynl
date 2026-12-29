@@ -117,6 +117,9 @@ fn main() {
         println!("cargo:rerun-if-env-changed={}", feature_to_cargo(feature));
     }
     println!("cargo:rerun-if-env-changed=CARGO_CFG_SANITIZE");
+    // pi-rust patches the C sources, which cargo does not watch once a build script names a file.
+    println!("cargo:rerun-if-changed=quickjs");
+    println!("cargo:rerun-if-changed=quickjs.bind.h");
 
     let src_dir = Path::new("quickjs");
 
@@ -394,6 +397,25 @@ where
 
     if env::var("CARGO_CFG_TARGET_OS").unwrap() == "wasi" {
         builder = builder.clang_arg("-fvisibility=default");
+    }
+
+    // From 'Add Android cross-compilation support' pull request
+    // https://github.com/DelSkayn/rquickjs/pull/834
+    if env::var("CARGO_CFG_TARGET_OS").unwrap() == "android" {
+        println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ARCH");
+        println!("cargo:rerun-if-env-changed=ANDROID_PLATFORM");
+
+        let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+        let arch = if arch == "x86" { "i686" } else { &arch };
+
+        let api_version = env::var("ANDROID_PLATFORM").unwrap_or_else(|_| "24".to_string());
+        let api_version = api_version
+            .trim()
+            .trim_start_matches("android-")
+            .parse::<u32>()
+            .unwrap();
+
+        builder = builder.clang_arg(format!("--target={arch}-linux-android{api_version}"));
     }
 
     let bindings = builder.generate().expect("Unable to generate bindings");

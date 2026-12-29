@@ -10,7 +10,7 @@ use pi_ai::{AssistantMessage, AssistantMessageEventStream, Context, Message, Mod
 use super::{AgentSession, lock};
 use crate::cache_stats::{CacheMiss, cache_miss_notice, detect_cache_miss};
 use crate::cache_warmer::{
-    CacheWarmRequest, CacheWarmer, CacheWarmerHost, CacheWarmingAction, CacheWarmingDecisionEvent, CacheWarmingStatus,
+    CacheWarmer, CacheWarmerHost, CacheWarmingAction, CacheWarmingDecisionEvent, CacheWarmingStatus,
 };
 use crate::session::EntryData;
 use crate::settings::schema::CacheWarmingMode;
@@ -124,15 +124,14 @@ impl AgentSession {
                     && len.checked_sub(1).and_then(|index| state.messages.get(index)).map(message_stamp) == last
             })
         });
-        let request = CacheWarmRequest { model: model.clone(), context: context.clone(), options: options.clone() };
-        self.cache_warmer.start(request, is_current);
+        self.cache_warmer.start_with(model.clone(), options.clone(), || context.clone(), is_current);
     }
 
-    /// The cache miss a completed response paid for, with its notice, when `showCacheMissNotices`
+    /// The cache miss a completed response paid for, with its notice, when `notices.cacheMisses`
     /// is on. Call before the message is persisted.
     pub(crate) fn cache_miss_notice(&self, message: &AssistantMessage) -> Option<(CacheMiss, String)> {
         if matches!(message.stop_reason, StopReason::Error | StopReason::Aborted)
-            || !self.settings().show_cache_miss_notices()
+            || !self.settings().notices().shown(crate::settings::schema::Notice::CacheMisses)
         {
             return None;
         }

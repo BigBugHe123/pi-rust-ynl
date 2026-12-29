@@ -4,6 +4,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use crate::child_lines::{ChildLines, ChildLinesBuilder};
 use crate::layout_node::LayoutNode;
 use crate::line_chunks::{LineChunks, chunks_len, flatten_chunks};
 
@@ -52,7 +53,8 @@ impl<T: Any> AsAny for T {
 }
 
 /// Mouse event kinds delivered to components.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum TuiMouseEventType {
     Press,
     Release,
@@ -63,7 +65,8 @@ pub enum TuiMouseEventType {
 }
 
 /// Mouse button of an event. Wheel and move events use `None`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum TuiMouseButton {
     Left,
     Middle,
@@ -72,8 +75,10 @@ pub enum TuiMouseButton {
 }
 
 /// Normalized cell-based mouse event. Coordinates are zero-based.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TuiMouseEvent {
+    #[serde(rename = "type")]
     pub kind: TuiMouseEventType,
     pub button: TuiMouseButton,
     /// Column local to the receiving component. Negative while a captured drag leaves it.
@@ -92,13 +97,16 @@ pub struct TuiMouseEvent {
     pub alt: bool,
     pub ctrl: bool,
     /// Logical lines for wheel events. Negative values scroll up.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub wheel_delta: Option<i32>,
     /// Consecutive click count for click events.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub click_count: Option<u32>,
 }
 
 /// What a component did with a mouse event.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
 pub struct TuiMouseEventResult {
     /// Stop propagation and suppress renderer-level fallback behavior.
     pub handled: bool,
@@ -278,6 +286,8 @@ pub type MouseLayout = Option<(usize, Vec<(ComponentRef, usize)>)>;
 pub struct Container {
     pub children: Vec<ComponentRef>,
     mouse_layout: MouseLayout,
+    /// The children's output of the last chunked render, read by scroll views to keep their place.
+    child_lines: Option<Rc<ChildLines>>,
 }
 
 impl Container {
@@ -304,9 +314,28 @@ impl Container {
         render_children_with_layout(&self.children, width, &mut self.mouse_layout)
     }
 
-    /// [`Container::render_children`] as the children's shared chunks, appended to `out`.
+    /// [`Container::render_children`] as the children's shared chunks, appended to `out`. Also keeps
+    /// the children's output for scroll views (upstream `ChildLines`).
     pub fn render_children_chunks(&mut self, width: usize, out: &mut LineChunks) {
-        render_children_chunks(&self.children, width, &mut self.mouse_layout, out);
+        let mut child_lines = ChildLinesBuilder::new(width, &self.children, self.child_lines.take());
+        layout_children(&self.children, width, &mut self.mouse_layout, |child| {
+            let start = out.len();
+            child.render_chunks(width, out);
+            child_lines.push(child, &out[start..]);
+            chunks_len(&out[start..])
+        });
+        self.child_lines = Some(child_lines.finish());
+    }
+
+    /// The children's output of the last chunked render.
+    pub(crate) fn child_lines(&self) -> Option<Rc<ChildLines>> {
+        self.child_lines.clone()
+    }
+
+    /// Draws each child with `render` and records the returned height for mouse hit testing.
+    /// Use this when a view can reuse a child's measured lines instead of rendering it again.
+    pub fn render_children_with(&mut self, width: usize, render: impl FnMut(&mut dyn Component) -> usize) {
+        layout_children(&self.children, width, &mut self.mouse_layout, render);
     }
 
     /// Container mouse dispatch: finds the child under the pointer and forwards the event.
@@ -346,6 +375,19 @@ pub fn render_children_chunks(
     mouse_layout: &mut MouseLayout,
     out: &mut LineChunks,
 ) {
+    layout_children(children, width, mouse_layout, |child| {
+        let start = out.len();
+        child.render_chunks(width, out);
+        chunks_len(&out[start..])
+    });
+}
+
+fn layout_children(
+    children: &[ComponentRef],
+    width: usize,
+    mouse_layout: &mut MouseLayout,
+    mut render: impl FnMut(&mut dyn Component) -> usize,
+) {
     let mut heights = match mouse_layout.take() {
         Some((_, mut heights)) => {
             heights.clear();
@@ -354,9 +396,8 @@ pub fn render_children_chunks(
         None => Vec::with_capacity(children.len()),
     };
     for child in children {
-        let start = out.len();
-        child.borrow_mut().render_chunks(width, out);
-        heights.push((child.clone(), chunks_len(&out[start..])));
+        let height = render(&mut *child.borrow_mut());
+        heights.push((child.clone(), height));
     }
     *mouse_layout = Some((width, heights));
 }

@@ -22,7 +22,7 @@ Website and documentation: [pi-rust.com](https://pi-rust.com).
 
 ## Install
 
-Linux and macOS:
+Linux, Android (Termux on arm64 or x86_64), and macOS:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/yannelli/pi-rust/main/install.sh | sh
@@ -73,18 +73,19 @@ Run `pi --help` to see all options. In interactive mode, type `/` to see the com
 | --- | --- |
 | [Install](crates/pi-coding-agent/docs/install.md) | Script options, manual install, provenance check, update, and build from source |
 | [Interactive commands](crates/pi-coding-agent/docs/commands.md) | `/diff`, `/context`, `/export`, `/init`, `/review`, `/undo`, `/retry`, and prompt history |
-| [CLI commands and flags](crates/pi-coding-agent/docs/cli.md) | `pi completion`, `pi doctor`, `pi sessions`, `pi stats`, run limits, structured output, and `pi extensions` |
+| [CLI commands and flags](crates/pi-coding-agent/docs/cli.md) | `pi completion`, `pi doctor`, `pi sessions`, `pi stats`, run limits, structured output, `pi extensions`, and commands from extensions |
 | [Extension marketplace](crates/pi-coding-agent/docs/marketplace.md) | Find, install, update, and remove native Rust extensions |
 | [Providers](crates/pi-coding-agent/docs/providers.md) | Wire protocols, logins, Cursor, Google Antigravity, `disabledProviders`, OpenRouter, and account model lists |
 | [Status line](crates/pi-coding-agent/docs/status-line.md) | The `marketplace:statusline` extension and the move from the built-in status line |
 | [Terminal](crates/pi-coding-agent/docs/terminal.md) | Themes, notifications, and the `marketplace:iterm2` extension |
 | [ACP mode](crates/pi-coding-agent/docs/acp.md) | `pi --mode acp` for Zed and other editors |
 | [ACP agents](crates/pi-coding-agent/docs/acp-providers.md) | Kiro CLI, Amp, and ACP registry agents as providers, `/acp`, and the `acpAgents` setting |
+| [Benchmarks](docs/benchmarks/README.md) | Compare memory, CPU time and startup for pi-rust and Node pi with and without extensions |
 | [Docs index](docs/INDEX.md) | Agent playbooks, parity, and the protocol notes of the subscription providers |
 
 ## Configuration
 
-pi-rust reads the same files as upstream pi, so the two can use one setup. To use a different folder in place of `~/.pi/agent`, set `PI_CODING_AGENT_DIR`.
+pi-rust reads the same files as upstream pi, so the two can use one setup. To use a different folder in place of `~/.pi/agent`, set `PI_CODING_AGENT_DIR` or pass `--agent-dir <dir>`, which takes precedence.
 
 | Path | Contents |
 | --- | --- |
@@ -106,6 +107,10 @@ pi-rust ports the upstream `pi` CLI and its libraries. This section lists the di
 
 ### Runtime
 
+- Sessions, settings, and RPC can carry the thinking levels `ultra`, `ultracode`, and `persistent` (see Additions). Upstream pi does not read them. RPC [`get_available_models`](crates/pi-coding-agent/docs/rpc.md#thinking-levels) lists each model's supported levels in `thinkingLevels`.
+- Tool search (`tool_search`, `api()`, `searchTools()`) splits Han and Thai text into single characters, where upstream uses ICU dictionary segmentation.
+- If an extension adds a custom message after the reply, `pi -p` still prints the reply. Upstream pi prints nothing.
+- In print mode (`pi -p`), Ctrl+C stops the run as SIGTERM does: pi aborts the agent, disposes the runtime, and exits with code 130. Before any exit, pi waits up to 15 seconds for a background persistent response to be cancelled on the server. Upstream pi exits on Ctrl+C at once.
 - New Kimi Code OAuth logins use the global `.ai` endpoints.
   - For a mainland China login, set `KIMI_CODE_OAUTH_HOST=https://auth.kimi.com`.
   - A new login stores its OAuth and API endpoints for later refreshes. Older logins without this metadata keep their mainland endpoints.
@@ -124,14 +129,19 @@ pi-rust ports the upstream `pi` CLI and its libraries. This section lists the di
 
   To run extensions on Node 22 or later, set `extensionRuntime` to `"node"` or `"auto"`, or use `--extension-runtime` or `PI_EXTENSION_RUNTIME`. On Node, native addons, `child_process.fork`, and V8-only modules work. If Node is missing, pi uses QuickJS. See [Node backend](docs/agents/node-compat.md#node-backend).
   The [extension package audit](docs/parity/extension-packages.md) compares the 70 most downloaded npm extension packages with upstream pi and lists the engine each one needs.
-- QuickJS comes from a vendored copy of `rquickjs-sys` 0.14.0 with one fix in `quickjs.c`: a module that waited only for a top-level-await dependency can be imported again later. Unpatched QuickJS-ng never settles that import. See `[patch.crates-io]` in `Cargo.toml`.
+- QuickJS child processes need `--input-type` for ES modules or TypeScript passed through `--eval` or stdin. `fork()` drops inherited eval and print options to run the child file. See [Extension runtime](docs/parity/GAPS.md#extension-runtime-pi-js).
+- QuickJS uses the ICU 78.2 list patterns from Node 22.22.2 for `Intl.ListFormat`. The Node backend uses the ICU data installed with Node.
+- QuickJS comes from a vendored copy of `rquickjs-sys` 0.14.0 with changes to `quickjs.c` for module loading and evaluation, `require()` of ES modules, CommonJS files that ES modules import, and V8's wording for runtime errors. See `[patch.crates-io]` in `Cargo.toml`.
 - `VERSION` of `@earendil-works/pi-coding-agent` is the upstream pi version that pi-rust has parity with, so version checks written for upstream releases pass. `PI_RUST_VERSION` is the pi-rust release. Upstream has no such export.
 - IPC handle retries use a pi-js-specific wrapper. Internal handle listeners receive an object with only `close()`. Cluster connections queued to a disconnected worker are not reclaimed. See [Extension runtime](docs/parity/GAPS.md#extension-runtime-pi-js).
 - On non-Linux Unix, a concurrent child spawn can inherit an IPC socket before QuickJS marks it close-on-exec. Node closes inherited descriptors in its macOS `posix_spawn` path. See [Platform](docs/parity/GAPS.md#platform).
-- In extensions, `ctx.sessionManager` reads return copies of entries, except `getEntries()` of the extension's own session. Upstream pi returns its own entry objects from all reads.
-  - As in upstream pi, `getEntries()` of the extension's own session returns the same entry objects on each call, and a message entry holds the message object that the `message_end` handlers received. The `context` of `turn_end` and `agent_before_settle` holds these objects too.
-  - The other reads, such as `getEntry()` and `getBranch()`, return new copies on each call. Changes to returned entries do not change the session.
-- The `tui` object of extension component factories has `mode`, but not `layoutRoot`, the fullscreen layout tree that upstream keeps private. Extensions that change that tree to place components beside the chat, such as the gentle-pi sidebar, cannot do it in pi-rust. See [Deferred work](docs/parity/GAPS.md#deferred-work).
+- In extensions, `ctx.sessionManager` reads return copies of entries, except `getEntries()` and `getBranch()` of the extension's own session. Upstream pi returns its own entry objects from all reads.
+  - As in upstream pi, `getEntries()` and `getBranch()` of the extension's own session return the same entry objects on each call, and a message entry holds the message object that the `message_end` handlers received. The `context` of `turn_end` and `agent_before_settle` holds these objects too.
+  - `getBranch()` follows the `parentId` that each entry had when it was read from the session. If an extension changes `parentId` on a returned entry, later paths in upstream pi follow the new value, but paths in pi-rust do not.
+  - The other reads, such as `getEntry()` and `getLeafEntry()`, return new copies on each call. Changes to returned entries do not change the session.
+- User packages can [supply extension factories before import](docs/extensions/loaders.md). Project packages cannot install loaders.
+- Extensions such as `@bismawy/pi-arnative` can wrap `InteractiveMode.prototype.showPackageUpdateNotification` and `setExtensionWidget` when they load. These wrappers do not change the native UI.
+- The `tui` object of extension component factories has `mode`, but not `layoutRoot`, the fullscreen layout tree that upstream keeps private. pi-rust has layout slots for extension components instead (see Additions).
 - The extension SDK still has gaps in child sessions, resource loading, and model runtimes.
   - A `DefaultResourceLoader` with extensions serves one child session for each `reload()`. Its factories run in the caller's extension host.
   - `SettingsManager` supports custom storage and queued writes, with limits on JSON values and live object references.
@@ -151,6 +161,7 @@ pi-rust ports the upstream `pi` CLI and its libraries. This section lists the di
 - In RPC mode, extension dialogs wait until the client sends a command other than a `get_*` query. `get_commands` answers while a `session_start` handler waits for a dialog. Upstream pi sends dialogs at once and reads no input until its `session_start` handlers finish. See [RPC mode](crates/pi-coding-agent/docs/rpc.md#extension-dialogs).
 - `grep` and `find` use the Rust `ignore` crate, so pi-rust does not download `rg` or `fd`.
 - The version check and `pi update --self` use the releases of this repository.
+- `pi --version`, `pi -v`, and ACP report the upstream Pi version by default for Orca compatibility. Set `PI_REPORT_UPSTREAM_VERSION=0` to report the installed pi-rust version. See [Version reporting](crates/pi-coding-agent/docs/acp.md#version-reporting) for Paseo and other clients.
 - Newer models come from the catalog at `pi-rust.com` (`PI_CATALOG_URL` overrides it), which this repository generates from upstream's catalog generator at the upstream commit of the latest release. Upstream pi reads its catalog from `pi.dev`. See [Model catalog](docs/model-catalog.md).
 - `/bug` offers Upload Report, Open GitHub Issue, and Export as Zip. Upload Report sends the report privately to `pi-rust.com` (`PI_BUG_REPORT_URL` overrides it). Open GitHub Issue writes the zip archive and opens a public prefilled issue form on `yannelli/pi-rust`; you submit it and attach the zip yourself. Upstream pi uploads the report to its Radius gateway (`radius.pi.dev`).
 - Install telemetry is off unless you turn it on with the `enableInstallTelemetry` setting or `PI_TELEMETRY=1`. When it is on, pi-rust sends the anonymous install and update ping (version and `User-Agent` only) to `pi-rust.com` (`PI_TELEMETRY_URL` overrides it). Upstream pi turns install telemetry on by default and pings `pi.dev`. For the same reason, the extension SDK's `SettingsManager.getEnableInstallTelemetry()` returns `false` when the setting is not set. Upstream returns `true`.
@@ -158,8 +169,14 @@ pi-rust ports the upstream `pi` CLI and its libraries. This section lists the di
 - Shares on a pi-rust.com account can expire (`sessionShareExpiry`) and can be private to you (`sessionShareVisibility`). On pi-rust.com you can rename, download, and delete them, and see their view counts. Upstream pi has no such options.
 - The first interactive `/share` asks where it sends sessions: pi.dev, as upstream pi does (Radius, or gists viewed on pi.dev), or a pi-rust.com account. pi.dev is the default, and nothing asks at startup. Upstream pi has no such question. See [Session sharing](crates/pi-coding-agent/docs/settings.md#session-sharing).
 - The `providerIdentity` setting chooses how model provider requests identify pi-rust. With `"pi"` (the default), the `User-Agent` is `pi/<version>` with the upstream pi version that pi-rust has parity with, and attribution headers name pi and `pi.dev`. With `"pi-rust"`, the `User-Agent` is `pi-rust/<pi-rust version>`, and attribution headers name pi-rust and `pi-rust.com`. Attribution headers are sent only while install telemetry is on. Upstream pi always reports its own version. See [Settings](crates/pi-coding-agent/docs/settings.md#provider-identity).
+- The completion list of the editor, also of an extension editor, differs from upstream pi in these ways:
+  - An open or loading list stays when its commands or models change or when an extension replaces the editor, for example at the end of startup. Upstream pi closes it.
+  - Each key typed while the list loads asks for it again. Upstream pi ignores the space of a `/model ` typed before the list opens.
+  - An aborted completion request delays the next one by at most 250 ms. In upstream pi, a request that fails or never ends stops completions.
+  - Tab after a command name and a space, such as `/model `, lists the arguments of the command, then files. Upstream pi lists files only, and only after more text.
 - Word movement in Chinese, Japanese, Korean (CJK), and Thai text uses ICU4X dictionaries, so some word boundaries differ from `Intl.Segmenter` in Node.
 - `pi-env` looks for remote daemons in a `pi-env-daemons` folder next to the `pi` program. Each release has a `pi-env-daemons-<tag>.tar.gz` archive with the daemons for Linux, Android (Termux), macOS, and Windows on x86-64 and arm64. Extract this archive in the folder that contains `pi`.
+- For staged remote writes over 512 KiB, `pi-env` checks for cancellation again before sending `commit`. If it sees a cancellation then, it leaves the file unchanged. Upstream pi checks only before sending each chunk.
 - `pi experimental` and its commands `server`, `client`, `durable`, and `vacation` need `PI_EXPERIMENTAL=1`, as in upstream pi. `server` and `client` use Unix sockets. On Windows, they show a message that they need Unix. Upstream pi also has no Windows transport.
 - When a local shell command exits, pi-durable stops waiting for output as upstream does: 100 ms after the exit, or 100 ms after the last chunk that follows the exit. Then:
   - It delivers the queued chunks and any chunk that the readers finish reading before they observe the stop signal.
@@ -195,10 +212,15 @@ pi-rust ports the upstream `pi` CLI and its libraries. This section lists the di
 | Ctrl+Enter (`app.message.interrupt`) stops the agent, also during a long tool call, and sends the queued messages and the editor text as one prompt | Needs Esc, which moves the queue to the editor, and then Enter | [Interactive commands](crates/pi-coding-agent/docs/commands.md) |
 | Esc clears the input draft when the agent is idle. Undo restores the draft. | | |
 | Submitted slash commands join prompts and shell commands in the Up and Down history | | |
+| Thinking modes after `max`: `ultra` (Codex Ultra), `ultracode` (Claude Code ultracode), and `persistent` (GPT-6.3 Astra persistent reasoning, with background streams that resume after a dropped connection and cancel on abort) | Thinking levels stop at `max` | [Thinking modes](crates/pi-coding-agent/docs/providers.md#thinking-modes-pi-rust-extension) |
 | `pi completion` and `pi doctor` | Has neither command | [CLI](crates/pi-coding-agent/docs/cli.md) |
+| Installed packages add shell commands and flags with `pi.cli` in `package.json` | Reads such a word as a prompt and rejects such a flag, unless an extension registers it | [Commands from extensions](crates/pi-coding-agent/docs/cli.md#commands-from-extensions) |
+| `ctx.shutdown({ then })` starts another program on the terminal after pi quits | `ctx.shutdown()` only quits | [Handing over the terminal](docs/extensions/native-protocol.md#handing-over-the-terminal) |
+| `pi.registerShortcut` takes `when: "emptyEditor"`: the editor keeps the key while it has text | A shortcut always takes its key | [Native extension protocol](docs/extensions/native-protocol.md#initialize-host-to-extension) |
 | `pi sessions` and `pi stats` | Lists and deletes sessions only in its session picker (`pi -r` and `/resume`). Shows usage only for the current session (`/session`). | [Sessions](crates/pi-coding-agent/docs/cli.md#sessions) |
 | `pi extensions` lists, installs, removes, enables, and disables extensions through the package and resource settings | | [Extensions](crates/pi-coding-agent/docs/cli.md#extensions) |
 | `marketplace:` package sources, `pi extensions search`, and `pi extensions info`, which use signed indexes and checksummed native binaries | Has no Rust extension marketplace | [Marketplace](crates/pi-coding-agent/docs/marketplace.md) |
+| `/experimental` lists settings for alpha, beta, and experimental features separately from `/settings` | Has no `/experimental` command | [/experimental](crates/pi-coding-agent/docs/commands.md#experimental) |
 | The `/extensions` browser searches, installs, updates, removes, enables, and disables extensions, then offers a reload | Has no `/extensions` command | [/extensions](crates/pi-coding-agent/docs/commands.md#extensions) |
 | Run limits (`--max-turns`, `--max-cost`) and structured output (`--output-schema`, `--output-retries`) | | [Run limits](crates/pi-coding-agent/docs/cli.md#run-limits) |
 | `pi --mode acp`, with several sessions per connection and the client's stdio and HTTP MCP servers | Needs the separate pi-acp adapter. pi-acp accepts no HTTP MCP servers, keeps one session per connection, rejects a prompt while pi runs on its own, and ends failed turns with `end_turn`. | [ACP mode](crates/pi-coding-agent/docs/acp.md) |
@@ -206,9 +228,9 @@ pi-rust ports the upstream `pi` CLI and its libraries. This section lists the di
 | Account model lists for OpenAI Codex, Anthropic, GitHub Copilot, OpenAI, xAI, Google, and Cursor | Limits only OpenRouter | [Account model lists](crates/pi-coding-agent/docs/providers.md#account-model-lists) |
 | Claude Mythos 5.2 (`claude-mythos-5-2`) is in the `anthropic` catalog with the settings and prices of Claude Fable 5.2. pi removes it for an account whose model list does not name it. | Has no Mythos 5.2 model | [Account model lists](crates/pi-coding-agent/docs/providers.md#account-model-lists) |
 | `/usage`, `pi usage`, and the native extension method `usage.get` show the subscription limits of the Claude, ChatGPT (Codex), Cursor, SuperGrok (`xai`, with Grok Build), and Google Antigravity logins | Has no usage report | [Subscription usage limits](docs/providers/usage.md) |
-| Fast mode for models that have one: `/fast`, `--fast`, the `fastMode` setting, the ACP **Fast mode** option, and RPC `set_fast_mode` | Has no fast mode | [Fast mode](crates/pi-coding-agent/docs/providers.md#fast-mode-pi-rust-extension) |
+| Fast mode: `⚡ FAST` in the footer, `/fast status`, `/fast`, `--fast`, the `fastMode` setting, the ACP `speed` selector, and RPC `set_fast_mode` | Has no fast mode | [Fast mode](crates/pi-coding-agent/docs/providers.md#fast-mode-pi-rust-extension) |
 | The subscription providers `cursor` and `google-antigravity` | Has none of them | [Subscription providers](crates/pi-coding-agent/docs/providers.md#cursor-and-google-antigravity-pi-rust-extension) |
-| ACP agents as providers: Kiro CLI (V3), Amp, and the agents of the ACP registry run over stdio with their own tools. `/acp` installs and manages them. | Has no ACP client | [ACP agents](crates/pi-coding-agent/docs/acp-providers.md) |
+| ACP agents as providers: Kiro CLI (V3), Amp, and the agents of the ACP registry run over stdio with their own tools. `/acp` manages them and opens remote history. Compatible agents accept system instructions and explicitly shared pi tools. `/acp auto-approve on` approves tool requests for one agent in the current session. | Has no ACP client | [ACP agents](crates/pi-coding-agent/docs/acp-providers.md) |
 | The global `disabledProviders` setting hides providers from model selection and keeps their credentials. The TUI `/settings` menu has a **Disabled providers** list. | | [Disable providers](crates/pi-coding-agent/docs/providers.md#disable-providers) |
 | The global `rememberLastModel` setting (on by default) saves each model you switch to as the default | Saves the default model only with the selector's set-as-default key | [Remember the last model](crates/pi-coding-agent/docs/providers.md#remember-the-last-model-pi-rust-extension) |
 | `/settings` items for the `retry.*` and `retry.provider.*` values | Sets these values only in `settings.json` | [Retry settings](crates/pi-coding-agent/docs/providers.md#retry-settings) |
@@ -219,10 +241,12 @@ pi-rust ports the upstream `pi` CLI and its libraries. This section lists the di
 | Mermaid `gantt` charts and `gitGraph` diagrams render as terminal art. Git graphs are always drawn top to bottom (`BT` flips them). | Shows these diagrams as source | |
 | The iTerm2 integration and `/terminal-setup`, as the `marketplace:iterm2` extension | | [iTerm2 integration](crates/pi-coding-agent/docs/terminal.md#iterm2-integration) |
 | The extension UI call `ctx.ui.writeTerminal(data, { tmuxPassthrough })` writes raw bytes to the terminal | Has no such call | |
-| Footer data of `ctx.ui.setFooter` also has `getSessionStats()` (`input`, `output`, `cacheRead`, `cacheWrite`, `cost`, `contextTokens`, `contextWindow`, `contextPercent`) and `getRunState()` (`idle`, `working`, `blocked`, `done`, or `error`) | Has neither | |
+| `ctx.ui.custom(factory, { signal })` takes an abort signal like the other dialogs. An aborted signal shows nothing, and an abort closes the shown component. The call then resolves with `undefined`. | Has no `signal` option for `custom` | [#489](https://github.com/yannelli/pi-rust/issues/489) |
+| Footer data of `ctx.ui.setFooter` also has `getSessionStats()` for token counts, context, billing, routing, the login of the latest request, and Fast Mode, plus `getRunState()` (`idle`, `working`, `blocked`, `done`, or `error`) | Has neither | [Footer data](docs/extensions/native-protocol.md#footer-data) |
 | Native extensions: a package lists programs in `package.json` `pi.native`, and pi runs each one as an extension over JSON-RPC on stdio. `pi.extensions` can also name a shared library to load in-process through the C ABI on macOS, Windows, and dynamically linked Linux builds | Loads only TypeScript and JavaScript extensions | [Native extension protocol](docs/extensions/native-protocol.md) |
 | Extensions call tools of the session's MCP servers outside a tool call, for example from a hook: `pi.callMcpTool(server, tool, args)` and the native method `mcp.callTool` | Has no MCP tool calls for extensions | [mcp.callTool](docs/extensions/native-protocol.md#mcp) |
 | Extension events for hook runners: `instructions_loaded`, `prompt_expansion`, `notification`, `tool_call_blocked`, `cwd_changed`, and `before_provider_auth`. `session_start` handlers can call `ctx.switchSession()`. | Has none of these events. Only command contexts have `switchSession`. | [pi-rust events](docs/extensions/native-protocol.md#pi-rust-events) |
+| After compaction, pi carries original user text alongside the summary and recent turns, including when an extension writes the summary. | Relies on the summary for earlier requests | [Compaction](docs/extensions/native-protocol.md#compaction) |
 | A `session_before_compact` result can set `customInstructions` for that compaction. The text replaces the instructions of the event, so a handler that keeps them adds its text to `event.customInstructions`. | Reads only `cancel` and `compaction` | [Events](docs/extensions/native-protocol.md#events) |
 | Native extensions draw the rows of tools without renderers, such as the built-in tools (`toolRenderers`). They can also animate a spinner inside drawn rows, refresh rows on a timer, read the TUI theme, and set the working indicator. | | [Renderers](docs/extensions/native-protocol.md#renderers) |
 | `ctx.ui.setChatStyle` (`ui.setChatStyle`) puts prefixes before user and assistant messages, collapses finished thinking, and rounds the editor. It also sets the editor border color and the prompt layout (`frame`, `caret`, or `harbor`). | | [Chat style](docs/extensions/native-protocol.md#ui) |
@@ -234,6 +258,7 @@ pi-rust ports the upstream `pi` CLI and its libraries. This section lists the di
 | MCP elicitation: servers can ask the user for form data or to open a URL. The extension events `mcp_elicitation` and `mcp_elicitation_result` can answer a request or change the answer of the user. | Has no MCP elicitation | [MCP elicitation events](docs/extensions/native-protocol.md#mcp-elicitation-events) |
 | The extension event `message_display` replaces the text of an assistant message on the screen in the TUI. The session and the model context keep the original text. | Has no display-only event. `registerMarkdownTransformer` changes the Markdown at each render. | [Events](docs/extensions/native-protocol.md#events) |
 | Deferred context: the `contextExposure` setting and the skill frontmatter `exposure: deferred` keep skills and extension context entries, such as agent configs, out of the system prompt. `tool_search` finds them. | Lists every skill in the system prompt. Only tools can be deferred. | [Deferred context](crates/pi-coding-agent/docs/deferred-context.md) |
+| Fullscreen layout slots ([#320](https://github.com/yannelli/pi-rust/issues/320)): `ctx.ui.setSidePanel(factory, { width })` places an extension component to the right of the transcript and `ctx.ui.setBottomBar(factory)` one below the dock, in fullscreen mode. The panel is drawn at `width` columns, or 30% of the terminal without it, so a panel that fills its width leaves the transcript the rest of the row. `null` or `undefined` clears a slot. | Keeps `tui.layoutRoot` private, so an extension cannot place components beside the chat | [#320](https://github.com/yannelli/pi-rust/issues/320) |
 | A choice of extension engine: the `extensionRuntime` setting, `--extension-runtime`, and `PI_EXTENSION_RUNTIME` (`quickjs`, `node`, or `auto`) | Always runs extensions on Node | [Extension runtime](crates/pi-coding-agent/docs/cli.md#extension-runtime) |
 
 ### Bug fixes that are open upstream

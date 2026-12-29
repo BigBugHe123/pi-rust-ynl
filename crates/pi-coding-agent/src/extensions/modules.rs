@@ -18,6 +18,7 @@ const HOST_FILES: &[(&str, &str)] = &[
     ("api.js", include_str!("js/api.js")),
     ("bridge.js", include_str!("js/bridge.js")),
     ("builtin_extensions.js", include_str!("js/builtin_extensions.js")),
+    ("builtin_render.js", include_str!("js/builtin_render.js")),
     ("child_wait.js", include_str!("js/child_wait.js")),
     ("builtin_providers.js", include_str!("js/builtin_providers.js")),
     ("cli_args.js", include_str!("js/cli_args.js")),
@@ -25,9 +26,11 @@ const HOST_FILES: &[(&str, &str)] = &[
     ("coding_utils.js", include_str!("js/coding_utils.js")),
     ("coding_unsupported.js", include_str!("js/coding_unsupported.js")),
     ("compaction_utils.js", include_str!("js/compaction_utils.js")),
+    ("component_patches.js", include_str!("js/component_patches.js")),
     ("component_shims.js", include_str!("js/component_shims.js")),
     ("context.js", include_str!("js/context.js")),
     ("context_color.js", include_str!("js/context_color.js")),
+    ("editor.js", include_str!("js/editor.js")),
     ("trust_lock.js", include_str!("js/trust_lock.js")),
     ("host.js", include_str!("js/host.js")),
     ("models.js", include_str!("js/models.js")),
@@ -54,6 +57,8 @@ const HOST_FILES: &[(&str, &str)] = &[
     ("stderr_route.js", include_str!("js/stderr_route.js")),
     ("stream.js", include_str!("js/stream.js")),
     ("theme.js", include_str!("js/theme.js")),
+    ("transcript.js", include_str!("js/transcript.js")),
+    ("tui.js", include_str!("js/tui.js")),
     ("ui.js", include_str!("js/ui.js")),
 ];
 
@@ -115,7 +120,7 @@ pub(crate) fn virtual_modules() -> VirtualModules {
     modules.insert("typebox", reexport_with_default("typebox/build/index.mjs"));
     modules.insert("typebox/compile", reexport_with_default("typebox/build/compile/index.mjs"));
     modules.insert("typebox/value", reexport_with_default("typebox/build/value/index.mjs"));
-    modules.insert("@earendil-works/pi-tui", reexport("pi-tui/src/index.ts"));
+    modules.insert("@earendil-works/pi-tui", reexport("host/tui.js"));
     modules.insert("@earendil-works/pi-ai/compat", reexport("host/ai.js"));
     modules.insert("@earendil-works/pi-ai/models", reexport("host/models.js"));
     modules.insert("@earendil-works/pi-ai/oauth", VirtualModule::Json(serde_json::json!({})));

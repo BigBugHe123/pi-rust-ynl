@@ -12,7 +12,7 @@ use pi_ai::model_operations::{classifier_error_result, image_error_result, model
 use pi_ai::{AssistantMessage, Model, RequestOptions, ToolCall};
 use pi_codemode::{
     CODEMODE_STORE_ENTRY_TYPE, CodemodeHost, CodemodeModels, CodemodeStoreEntryData, CodemodeToolInfo, ModelType,
-    NestedToolOutcome, read_codemode_store,
+    NestedToolOutcome, PendingNamespace, read_codemode_store,
 };
 use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
@@ -50,6 +50,10 @@ impl CodemodeHost for SessionCodemodeHost {
         callable.iter().map(|tool| CodemodeToolInfo::from_tool(tool.as_ref())).collect()
     }
 
+    fn pending_namespaces(&self) -> Vec<PendingNamespace> {
+        self.session.upgrade().map(|session| session.pending_namespaces()).unwrap_or_default()
+    }
+
     /// Calls outside the agent loop run against the callable tools without the loop's hooks.
     async fn execute_tool(
         &self,
@@ -73,6 +77,7 @@ impl CodemodeHost for SessionCodemodeHost {
             context: &context,
             before_tool_call: None,
             after_tool_call: None,
+            missing_tool_error: None,
             parent_tool_call_id: Some(parent),
             tool_context: None,
             cancel,

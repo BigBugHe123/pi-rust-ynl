@@ -74,6 +74,16 @@ fn derives_strict_schemas_without_changing_tool_definitions() {
     assert_eq!(strict["properties"]["nullable"], json!({"anyOf": [{"type": "string"}, {"type": "null"}]}));
 }
 
+// #12049: OpenAI and Anthropic strict mode accept an enum without a type
+#[test]
+fn keeps_strict_mode_for_enum_only_schemas() {
+    let parameters =
+        json!({"type": "object", "properties": {"level": {"enum": ["low", "high"]}}, "required": ["level"]});
+    let candidate = tool(parameters, Some(json!({"type": "json_schema", "strict": "prefer"})));
+    let converted = convert_responses_tools(&[candidate], ResponsesToolOptions::default()).unwrap();
+    assert_eq!(converted[0]["strict"], true);
+}
+
 #[test]
 fn falls_back_or_rejects_schemas_that_cannot_be_converted() {
     let cases = [
@@ -92,6 +102,19 @@ fn falls_back_or_rejects_schemas_that_cannot_be_converted() {
         (
             json!({"type": "object", "properties": {"child": {"$ref": "https://example.com/child.json"}}, "required": ["child"]}),
             "$ref schemas are unsupported",
+        ),
+        // #12049: OpenAI strict mode rejects schema nodes without a type
+        (
+            json!({"type": "object", "properties": {"commandArguments": {"type": "array", "items": {}}}}),
+            "schemas without a type are unsupported",
+        ),
+        (
+            json!({"type": "object", "properties": {"value": {"description": "Any JSON value"}}, "required": ["value"]}),
+            "schemas without a type are unsupported",
+        ),
+        (
+            json!({"type": "object", "properties": {"mode": {"const": "fast"}}, "required": ["mode"]}),
+            "schemas without a type are unsupported",
         ),
     ];
     for (parameters, error) in cases {
@@ -183,20 +206,10 @@ fn strict_mode_preferences_follow_provider_support() {
 }
 
 #[test]
-fn recognizes_preferred_strict_tools_and_strict_tool_limit_messages() {
+fn recognizes_preferred_strict_tools() {
     let constrained = |config: Value| tool(payload_schema(), Some(config));
     assert!(prefers_json_schema_strict_sampling(&constrained(json!({"type": "json_schema", "strict": "prefer"}))));
     assert!(!prefers_json_schema_strict_sampling(&constrained(json!({"type": "json_schema", "strict": "require"}))));
     assert!(!prefers_json_schema_strict_sampling(&constrained(json!({"type": "grammar", "strict": "prefer"}))));
     assert!(!prefers_json_schema_strict_sampling(&tool(payload_schema(), None)));
-
-    for message in [
-        "The compiled grammar is too large, which would cause performance issues.",
-        "Too many strict tools (32). The maximum number of strict tools supported is 20.",
-        "The model returned the following errors: Schemas contains too many parameters with union types (20 parameters).",
-    ] {
-        assert!(is_strict_tool_limit_error_message(message), "{message}");
-    }
-    assert!(!is_strict_tool_limit_error_message("messages: field required"));
-    assert!(!is_strict_tool_limit_error_message("Too many strict tools"));
 }

@@ -1,7 +1,7 @@
 //! Windows, following libuv (`src/win/error.c`, `src/win/process.c`, `src/win/fs.c`) and Node's `child_process`.
 
-use super::windows_paths::{is_legacy_wsl_bash, windows_directory};
-use super::{OpenMode, ShellConfig, path_exists, synthetic};
+use super::windows_paths::{git_bash_of_git_shell, is_legacy_wsl_bash, is_windows_bash_path, windows_directory};
+use super::{CommandTransport, OpenMode, ShellConfig, path_exists, synthetic};
 use crate::errors::Failure;
 use serde_json::{Map, Value};
 use std::collections::hash_map::RandomState;
@@ -298,17 +298,26 @@ pub fn resolve_program(program: &str, cwd: &str, env: &Map<String, Value>) -> Re
     Ok(found.to_string_lossy().into_owned())
 }
 
+/// Bash builds for Windows (Git Bash, MSYS2, Cygwin) cut quoted arguments after about 8 KB and split unquoted
+/// ones at newlines (upstream #12340), so `bash -c <command>` can run only part of a command. An environment
+/// variable arrives whole. The runner unsets it before the command runs, on the command's first line so that line
+/// numbers match `bash -c`, and fails for callers that append the command to the arguments instead.
+const WINDOWS_ENV_COMMAND_RUNNER: &str = r#": "${PI_BASH_COMMAND?pi: the command was not passed in PI_BASH_COMMAND}"; eval -- "unset PI_BASH_COMMAND; $PI_BASH_COMMAND""#;
+
 fn bash_config(program: &str) -> ShellConfig {
-    if is_legacy_wsl_bash(program, std::env::var("SystemRoot").ok().as_deref()) {
-        ShellConfig { program: program.into(), args: vec!["-s".into()], command_on_stdin: true }
+    let (args, transport) = if is_legacy_wsl_bash(program, std::env::var("SystemRoot").ok().as_deref()) {
+        (vec!["-s".into()], CommandTransport::Stdin)
+    } else if is_windows_bash_path(program) {
+        (vec!["-c".into(), WINDOWS_ENV_COMMAND_RUNNER.into()], CommandTransport::Env)
     } else {
-        ShellConfig { program: program.into(), args: vec!["-c".into()], command_on_stdin: false }
-    }
+        (vec!["-c".into()], CommandTransport::Argv)
+    };
+    ShellConfig { program: program.into(), args, transport }
 }
 
-fn where_bash() -> Option<String> {
+fn where_executable(executable: &str) -> Option<String> {
     let output = Command::new("where")
-        .arg("bash.exe")
+        .arg(executable)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -321,7 +330,25 @@ fn where_bash() -> Option<String> {
     path_exists(&first).then_some(first)
 }
 
-/// Node's shell resolution on Windows: a configured shell, Git Bash, `where bash.exe`, or `shell_unavailable`.
+/// Git Bash of the Git for Windows installation whose `git.exe` is on `PATH`, wherever it is installed
+/// (`git var GIT_SHELL_PATH`, Git 2.47+).
+fn git_bash_of_git_on_path() -> Option<String> {
+    let git = where_executable("git.exe")?;
+    let output = Command::new(git)
+        .args(["var", "GIT_SHELL_PATH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    git_bash_of_git_shell(String::from_utf8_lossy(&output.stdout).trim()).filter(|bash| path_exists(bash))
+}
+
+/// Node's shell resolution on Windows: a configured shell, Git Bash under Program Files, Git Bash of `git.exe` on
+/// `PATH`, `where bash.exe`, or `shell_unavailable`.
 pub fn shell_config(shell_path: Option<&str>) -> Result<ShellConfig, Failure> {
     if let Some(configured) = shell_path {
         if path_exists(configured) {
@@ -338,14 +365,18 @@ pub fn shell_config(shell_path: Option<&str>) -> Result<ShellConfig, Failure> {
     if let Some(found) = candidates.iter().find(|candidate| path_exists(candidate)) {
         return Ok(bash_config(found));
     }
-    if let Some(found) = where_bash() {
+    // Before the generic lookup, which usually finds the WSL launcher in System32 first.
+    if let Some(found) = git_bash_of_git_on_path() {
+        return Ok(bash_config(&found));
+    }
+    if let Some(found) = where_executable("bash.exe") {
         return Ok(bash_config(&found));
     }
     let searched: String = candidates.iter().map(|candidate| format!("  {candidate}\n")).collect();
     Err(Failure::new(
         "shell_unavailable",
         format!(
-            "No bash shell found. Options:\n  1. Install Git for Windows: https://git-scm.com/download/win\n  2. Add your bash to PATH (Cygwin, MSYS2, etc.)\n  3. Configure an explicit shellPath\n\nSearched Git Bash in:\n{}",
+            "No bash shell found. Options:\n  1. Install Git for Windows: https://git-scm.com/download/win\n  2. Add your bash to PATH (Cygwin, MSYS2, etc.)\n  3. Configure an explicit shellPath\n\nSearched Git Bash in:\n{}\n  the Git for Windows installation of git.exe on PATH",
             searched.trim_end()
         ),
     ))
@@ -474,6 +505,9 @@ pub fn after_spawn(child: &Child) {
         }
     }
 }
+
+/// Nothing to do: the daemon cannot catch `TerminateProcess`, and the job object kills its commands with it.
+pub fn on_exit_signal(_on_signal: impl FnOnce(i32) + Send + 'static) {}
 
 /// Node's `killProcessTree` on Windows: `taskkill /F /T`, not waited for.
 pub fn kill_tree(pid: u32) {

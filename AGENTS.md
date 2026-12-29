@@ -21,10 +21,12 @@
 | Task | Read |
 | --- | --- |
 | Find gaps, port upstream commits | [docs/parity/README.md](docs/parity/README.md) |
+| Change compaction or the user text sent after a summary | [docs/extensions/native-protocol.md](docs/extensions/native-protocol.md#compaction) |
+| Change native footer data or the status line | [Footer data](docs/extensions/native-protocol.md#footer-data) and [Status line](crates/pi-coding-agent/docs/status-line.md) |
 | Change edit diffs, patches, or word highlights | [docs/parity/jsdiff.md](docs/parity/jsdiff.md) |
 | Close a Node API gap in the extension runtime | [docs/agents/node-compat.md](docs/agents/node-compat.md) |
 | Diagnose a CI failure or a flaky test | [docs/agents/ci-triage.md](docs/agents/ci-triage.md) |
-| Ship a change | [docs/agents/release.md](docs/agents/release.md) |
+| Ship a change or update the release targets | [docs/agents/release.md](docs/agents/release.md) |
 | Run the scheduled gap review | [docs/agents/daily-gap-check.md](docs/agents/daily-gap-check.md) |
 | Change the Cursor or Google Antigravity provider | [docs/providers/subscription-providers.md](docs/providers/subscription-providers.md) |
 | Change a `fancy-regex` markdown rule in pi-tui | [crates/pi-tui/docs/fancy-regex.md](crates/pi-tui/docs/fancy-regex.md) |

@@ -1,32 +1,34 @@
 //! The interactive mode: its state, the renderer it drives, and helpers that schedule work on
 //! the UI thread (upstream `interactive-mode.ts` constructor and fields).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use pi_ai::{AssistantMessage, ContentBlock};
-use pi_tui::{ComponentRef, Container, EditorOptions, ProcessTerminal, TerminalRef, Tui, component, ui_loop};
+use pi_ai::ContentBlock;
+use pi_tui::{ComponentRef, Container, ProcessTerminal, TerminalRef, Tui, ui_loop};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use super::InteractiveOptions;
 use super::bridge::EventBridge;
 use super::components::custom_editor::Action;
 use super::components::{
-    AssistantMessageComponent, BashExecutionComponent, CustomEditor, EditorHandle, ExpandableText, FooterComponent,
-    SharedIndicator, ToolExecutionComponent,
+    AssistantMessageComponent, BashExecutionComponent, EditorHandle, ExpandableText, FooterComponent, SharedIndicator,
+    ToolExecutionComponent,
 };
 use super::footer_data::FooterData;
 use super::layout::{Layout, ModeThemeHost, apply_capability_overrides, create_tui, renderer_mode};
 use super::selector::SelectorSlot;
+use super::startup_editor::StartupEditor;
 use super::status::ProgramStatusReporter;
 use crate::agent_session::{AgentSession, AgentSessionRuntime};
+use crate::platform::changelog::ExtensionChangelogUpdate;
 use crate::settings::SettingsManager;
 use crate::settings::schema::TuiMode;
-use crate::theme::{InteractiveThemeController, ThemeControllerOptions, get_editor_theme};
+use crate::theme::{InteractiveThemeController, ThemeControllerOptions};
 
 pub(super) const DEFAULT_HIDDEN_THINKING_LABEL: &str = "Thinking...";
 pub(super) const DEFAULT_WORKING_MESSAGE: &str = "Working";
@@ -51,9 +53,19 @@ pub(super) struct LastStatus {
     pub message: Rc<RefCell<String>>,
 }
 
+pub(super) struct CacheWarmingNotice {
+    pub text: ComponentRef,
+    pub total_cost: Rc<Cell<f64>>,
+    pub note: Option<String>,
+}
+
 /// Mutable state of the mode. Borrow it briefly, never across calls into components.
 pub(super) struct ModeState {
     pub initialized: bool,
+    pub startup_editor_active: bool,
+    pub startup_listener: Option<pi_tui::TuiListenerId>,
+    pub startup_output: Option<Arc<crate::extensions::startup_output::StartupOutput>>,
+    startup_signal: Option<futures::future::BoxFuture<'static, i32>>,
     /// Set once startup finished and keys and commands work.
     pub ready: bool,
     pub shutting_down: bool,
@@ -63,10 +75,11 @@ pub(super) struct ModeState {
     pub last_sigint: Option<Instant>,
     pub last_escape: Option<Instant>,
     pub changelog_markdown: Option<String>,
+    pub extension_changelog_updates: Vec<ExtensionChangelogUpdate>,
     pub startup_notices_shown: bool,
     pub last_status: Option<LastStatus>,
+    pub cache_warming_notice: Option<CacheWarmingNotice>,
     pub streaming_component: Option<Rc<RefCell<AssistantMessageComponent>>>,
-    pub streaming_message: Option<AssistantMessage>,
     pub pending_tools: Vec<(String, Rc<RefCell<ToolExecutionComponent>>)>,
     pub boundary_rendered_entries: HashSet<String>,
     pub tool_output_expanded: bool,
@@ -97,6 +110,10 @@ impl ModeState {
     fn new(settings: &SettingsManager) -> Self {
         Self {
             initialized: false,
+            startup_editor_active: false,
+            startup_listener: None,
+            startup_output: None,
+            startup_signal: None,
             ready: false,
             shutting_down: false,
             exit: false,
@@ -104,10 +121,11 @@ impl ModeState {
             last_sigint: None,
             last_escape: None,
             changelog_markdown: None,
+            extension_changelog_updates: Vec::new(),
             startup_notices_shown: false,
             last_status: None,
+            cache_warming_notice: None,
             streaming_component: None,
-            streaming_message: None,
             pending_tools: Vec::new(),
             boundary_rendered_entries: HashSet::new(),
             tool_output_expanded: false,
@@ -161,7 +179,15 @@ pub struct InteractiveMode {
 
 impl InteractiveMode {
     /// Build the mode for `runtime`. Drive it with [`InteractiveMode::run`] inside a `LocalSet`.
-    pub fn new(runtime: Arc<AgentSessionRuntime>, mut options: InteractiveOptions) -> Rc<Self> {
+    pub fn new(runtime: Arc<AgentSessionRuntime>, options: InteractiveOptions) -> Rc<Self> {
+        Self::with_startup(runtime, options, None)
+    }
+
+    pub(super) fn with_startup(
+        runtime: Arc<AgentSessionRuntime>,
+        mut options: InteractiveOptions,
+        startup: Option<StartupEditor>,
+    ) -> Rc<Self> {
         let session = runtime.session();
         let settings = session.settings().clone();
         apply_capability_overrides(&settings);
@@ -169,21 +195,21 @@ impl InteractiveMode {
         let tui_mode = options.tui_mode.unwrap_or_else(|| settings.tui_mode());
         options.tui_mode = Some(tui_mode);
         let agent_dir = options.agent_dir.clone().unwrap_or_else(crate::config::agent_dir);
-        let (terminal, uses_process_terminal) = match options.terminal.clone() {
-            Some(terminal) => (terminal, false),
-            None => (Rc::new(RefCell::new(ProcessTerminal::new())) as TerminalRef, true),
-        };
+        let uses_process_terminal = options.terminal.is_none();
+        let mut prompt = startup.unwrap_or_else(|| {
+            let terminal = options.terminal.clone().unwrap_or_else(|| Rc::new(RefCell::new(ProcessTerminal::new())));
+            StartupEditor::new(terminal, tui_mode, &settings, &agent_dir)
+        });
         let (prompts, prompt_receiver) = unbounded_channel();
         let mode = Rc::new_cyclic(|weak: &Weak<InteractiveMode>| {
-            let tui = create_tui(tui_mode, terminal.clone(), &settings, &agent_dir, weak.clone());
-            tui.set_clear_on_shrink(settings.clear_on_shrink());
-            let editor_options = EditorOptions {
-                padding_x: settings.editor_padding_x() as usize,
-                autocomplete_max_visible: settings.autocomplete_max_visible() as usize,
-            };
-            let custom_editor = CustomEditor::new(&tui, get_editor_theme(), editor_options, true);
-            let editor = custom_editor.handle();
-            let editor_component: ComponentRef = component(custom_editor);
+            let mut state = ModeState::new(&settings);
+            state.startup_editor_active = prompt.attach(weak.clone());
+            state.last_sigint = prompt.last_clear.get();
+            state.startup_signal = prompt.signal.take();
+            let tui = prompt.tui.clone();
+            let terminal = tui.terminal();
+            let editor = prompt.editor.clone();
+            let editor_component = prompt.component.clone();
             let mut editor_container = Container::new();
             editor_container.add_child(editor_component.clone());
             let editor_container = Rc::new(RefCell::new(editor_container));
@@ -201,7 +227,7 @@ impl InteractiveMode {
                 options: RefCell::new(options),
                 tui: RefCell::new(tui),
                 retired_tuis: RefCell::new(Vec::new()),
-                terminal: terminal.clone(),
+                terminal,
                 uses_process_terminal,
                 bridge: EventBridge::new(ui_loop::waker()),
                 ui,
@@ -212,13 +238,13 @@ impl InteractiveMode {
                 footer_data,
                 theme: RefCell::new(None),
                 program_status: RefCell::new(ProgramStatusReporter::default()),
-                state: RefCell::new(ModeState::new(&settings)),
+                state: RefCell::new(state),
                 prompts,
                 prompt_receiver: RefCell::new(Some(prompt_receiver)),
             }
         });
         mode.install_theme_controller();
-        mode.install_debug_handler(&mode.tui());
+        mode.install_input_handlers(&mode.tui());
         let bridge = mode.bridge.clone();
         runtime.set_rebind_session(Some(Arc::new(move |session: &Arc<AgentSession>| bridge.rebind(session))));
         let bridge = Arc::downgrade(&mode.bridge);
@@ -395,9 +421,10 @@ impl InteractiveMode {
             previous.set_layout_root(None);
         }
         let settings = self.settings();
-        let next = create_tui(mode, self.terminal.clone(), &settings, &self.agent_dir, self.weak.clone());
+        let owner = self.weak.clone();
+        let next = create_tui(mode, self.terminal.clone(), &settings, &self.agent_dir, move || owner.upgrade());
         next.set_clear_on_shrink(clear_on_shrink);
-        self.install_debug_handler(&next);
+        self.install_input_handlers(&next);
         let saved = if next.is_viewport() { None } else { self.state.borrow_mut().main_screen_state.take() };
         if let Some(state) = saved {
             next.restore_render_state(state);
@@ -425,7 +452,19 @@ impl InteractiveMode {
         true
     }
 
-    fn install_debug_handler(&self, tui: &Tui) {
+    fn install_input_handlers(&self, tui: &Tui) {
+        // JS posts actions during handleInput. Run them outside the editor borrow
+        // but before another key in the same terminal read changes the draft.
+        let mirror = self.state.borrow().extensions.mirror.clone();
+        let weak = self.weak.clone();
+        tui.add_input_listener(move |_| {
+            if mirror.editor_event_pending.load(std::sync::atomic::Ordering::Acquire)
+                && let Some(mode) = weak.upgrade()
+            {
+                mode.drain_events();
+            }
+            pi_tui::TuiInputListenerResult::Pass
+        });
         let weak = self.weak.clone();
         tui.set_on_debug(Some(Box::new(move || {
             if let Some(mode) = weak.upgrade() {
@@ -436,6 +475,7 @@ impl InteractiveMode {
 
     /// Process queued session events.
     pub fn drain_events(&self) {
+        self.state.borrow().extensions.mirror.editor_event_pending.store(false, std::sync::atomic::Ordering::Release);
         for event in self.bridge.drain() {
             self.handle_event(event);
         }
@@ -454,8 +494,14 @@ impl InteractiveMode {
         if self.uses_process_terminal {
             crate::signals::install_dead_terminal_exit();
             let weak = self.weak.clone();
+            let signal = self
+                .state
+                .borrow_mut()
+                .startup_signal
+                .take()
+                .unwrap_or_else(|| Box::pin(crate::signals::termination_signal()));
             tokio::task::spawn_local(async move {
-                crate::signals::termination_signal().await;
+                signal.await;
                 crate::signals::kill_tracked_detached_children();
                 if let Some(mode) = weak.upgrade() {
                     mode.request_signal_shutdown();
@@ -470,7 +516,7 @@ impl InteractiveMode {
             if let Err(error) = self.run_once().await {
                 self.bridge.close();
                 self.state.borrow_mut().shutting_down = true;
-                self.tui().stop(pi_tui::TuiStopOptions::default());
+                self.stop(None);
                 return Err(error);
             }
         }

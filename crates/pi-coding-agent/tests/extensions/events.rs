@@ -34,6 +34,8 @@ async fn lifecycle_events_arrive_in_order() {
 	const types = ["session_start", "input", "before_agent_start", "agent_start", "turn_start", "tool_call",
 		"tool_execution_start", "tool_execution_end", "tool_result", "turn_end", "agent_end"];
 	for (const type of types) pi.on(type, (event) => { seen.push(event.type === "turn_end" ? `turn_end:${event.turnIndex}` : event.type); });
+	pi.on("agent_start", (_, ctx) => { seen.push(`idle=${ctx.isIdle()}`); });
+	pi.on("agent_settled", (_, ctx) => { seen.push(`agent_settled:idle=${ctx.isIdle()}`); });
 	pi.on("message_end", (event) => { seen.push(`message_end:${event.message.role}`); });
 	pi.registerCommand("seen", { handler: async (_args, ctx) => ctx.ui.notify(seen.join(" ")) });
 "#;
@@ -47,9 +49,9 @@ async fn lifecycle_events_arrive_in_order() {
     h.session.prompt("go", Vec::new()).await.unwrap();
     h.session.prompt("/seen", Vec::new()).await.unwrap();
     // Upstream runs `tool_call` and `tool_result` inside the tool execution events.
-    let expected = "session_start input before_agent_start agent_start turn_start message_end:system \
+    let expected = "session_start input before_agent_start agent_start idle=false turn_start message_end:system \
         message_end:user message_end:assistant tool_execution_start tool_call tool_result tool_execution_end \
-        message_end:toolResult turn_end:0 turn_start message_end:assistant turn_end:1 agent_end";
+        message_end:toolResult turn_end:0 turn_start message_end:assistant turn_end:1 agent_end agent_settled:idle=true";
     assert_eq!(h.ui.calls(), vec![format!("notify(info): {expected}")]);
     assert_eq!(h.errors(), Vec::<String>::new());
 }
@@ -363,6 +365,44 @@ async fn an_instructions_result_keeps_the_compaction_of_an_earlier_handler() {
     let compaction = entries.iter().find(|entry| entry["type"] == "compaction").expect("compaction entry");
     assert_eq!(compaction["summary"], "extension summary");
     assert_eq!(compaction["fromHook"], true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn extension_summary_cannot_clip_the_original_request_out_of_the_next_turn() {
+    let body = r#"
+    pi.on("session_before_compact", event => ({
+        compaction: {
+            summary: "Work on CSV export",
+            firstKeptEntryId: event.branchEntries.at(-1).id,
+            tokensBefore: 256000,
+        },
+    }));
+"#;
+    let h = harness(Setup {
+        files: vec![("compact.ts", with_probe(body))],
+        load: vec!["compact.ts"],
+        responses: ["working", "noted", "continued"].map(FauxResponse::text).to_vec(),
+        settings: json!({"compaction": {"keepRecentTokens": 1}}),
+        ..Setup::default()
+    })
+    .await;
+    let original = format!(
+        "Implement CSV export.\n{}\nDo not change the public API or the database schema.",
+        "details ".repeat(400)
+    );
+    let correction = "Correction: use semicolons instead of commas.";
+    h.session.prompt(&original, Vec::new()).await.unwrap();
+    h.session.prompt(correction, Vec::new()).await.unwrap();
+    let result = h.session.compact(None).await.unwrap();
+    assert_eq!(result.summary, "Work on CSV export");
+    h.session.prompt("Continue", Vec::new()).await.unwrap();
+    let requests = h.provider.requests();
+    assert_eq!(requests.len(), 3);
+    let Message::User(checkpoint) = &requests[2].messages[0] else { panic!("missing checkpoint") };
+    let text = checkpoint.content.text();
+    assert!(text.contains("Work on CSV export"));
+    assert!(text.find(&original).unwrap() < text.find(correction).unwrap());
+    assert_eq!(text.matches(&original).count(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -730,4 +770,107 @@ async fn a_continued_run_sends_the_prepare_loadout_result_of_the_new_loadout() {
             vec![("lister".into(), "probe active: false".into())]
         ]
     );
+}
+
+// Upstream c97567e53: an active tool's `directCallError` answers the model's call of a tool the turn does not have.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_direct_call_error_hook_answers_the_models_call_of_a_missing_tool() {
+    let body = r#"
+	pi.registerTool({
+		name: "helper", label: "helper", description: "Only reachable from other tools.", parameters: Type.Object({}),
+		exposure: "codemode",
+		async execute() { return { content: [{ type: "text", text: "helped" }], details: {} }; },
+	});
+	pi.registerTool({
+		name: "guide", label: "guide", description: "Says where tools are.", parameters: Type.Object({}),
+		exposure: "model-only",
+		directCallError(name, loadout) {
+			if (name === "boom") throw new Error("guide failed");
+			if (name === "ghost") return "ghost is elsewhere";
+			return loadout.callable.some((tool) => tool.name === name) ? `Call ${name} through run_tools` : undefined;
+		},
+		async execute(_id, _params, _signal, _onUpdate, ctx) {
+			const nested = await ctx.executeTool("ghost", {});
+			return { content: nested.result.content, details: {} };
+		},
+	});
+"#;
+    let h = harness(Setup { files: vec![("guide.ts", with_probe(body))], load: vec!["guide.ts"], ..Setup::default() })
+        .await;
+    let call = async |name: &str| {
+        h.provider.push(FauxResponse::tool_call("c1", name, json!({})));
+        h.provider.push(FauxResponse::text("done"));
+        h.session.prompt("go", Vec::new()).await.unwrap();
+        let messages = h.session.messages();
+        let result = messages.iter().rev().find_map(|message| match message {
+            Message::ToolResult(result) => Some(result.clone()),
+            _ => None,
+        });
+        let result = result.expect("tool result");
+        assert!(result.is_error || name == "guide", "{name}");
+        result.content.iter().filter_map(pi_ai::ContentBlock::as_text).collect::<String>()
+    };
+
+    assert_eq!(call("helper").await, "Call helper through run_tools");
+    assert_eq!(call("nope").await, "Tool nope not found");
+    // A throw is reported, and the call gets the loop's text.
+    assert_eq!(call("boom").await, "Tool boom not found");
+    assert_eq!(h.errors(), ["direct_call_error: guide failed"]);
+    // Calls tools make keep the loop's text: the hook answers only the model.
+    assert_eq!(call("ghost").await, "ghost is elsewhere");
+    assert_eq!(call("guide").await, "Tool ghost not found");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn message_update_handlers_see_the_message_as_it_was_at_each_event() {
+    let body = r#"
+	const seen = [];
+	pi.on("message_update", (event) => {
+		const e = event.assistantMessageEvent;
+		// Upstream hands out the live partial and a shallow copy of it.
+		if (e.partial.content !== event.message.content) seen.push("unshared");
+		seen.push(JSON.stringify(event.message.content));
+	});
+	pi.registerCommand("seen", { handler: async (_args, ctx) => ctx.ui.notify(JSON.stringify(seen)) });
+"#;
+    let content = vec![
+        pi_ai::ContentBlock::Thinking { thinking: "plan ".repeat(9), thinking_signature: None, redacted: false },
+        pi_ai::ContentBlock::text("🦀 crab ".repeat(30)),
+        pi_ai::ContentBlock::ToolCall(pi_ai::ToolCall {
+            id: "c1".into(),
+            name: "probe".into(),
+            arguments: json!({"text": "x".repeat(40), "n": [1, 2.5, true]}).as_object().unwrap().clone(),
+            ..Default::default()
+        }),
+    ];
+    let h = harness(Setup {
+        files: vec![("updates.ts", with_probe(body))],
+        load: vec!["updates.ts"],
+        responses: vec![
+            FauxResponse::Message { content: content.clone(), stop: StopReason::ToolUse },
+            FauxResponse::Message { content: content[1..2].to_vec(), stop: StopReason::Stop },
+        ],
+        ..Setup::default()
+    })
+    .await;
+    let expected = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = expected.clone();
+    h.session.subscribe(move |event| {
+        if let pi_coding_agent::agent_session::AgentSessionEvent::Agent(pi_agent::AgentEvent::MessageUpdate {
+            message,
+            ..
+        }) = event
+        {
+            sink.lock().unwrap().push(serde_json::to_value(message.as_ref()).unwrap()["content"].clone());
+        }
+    });
+    h.session.prompt("go", Vec::new()).await.unwrap();
+    h.session.prompt("/seen", Vec::new()).await.unwrap();
+    let calls = h.ui.calls();
+    let seen: Vec<String> = serde_json::from_str(calls[0].strip_prefix("notify(info): ").unwrap()).unwrap();
+    let seen: Vec<Value> = seen.iter().map(|content| serde_json::from_str(content).unwrap()).collect();
+    let expected = expected.lock().unwrap().clone();
+    assert!(expected.len() > 60, "{} updates", expected.len());
+    assert_eq!(seen, expected);
+    assert_eq!(h.errors(), Vec::<String>::new());
 }

@@ -108,11 +108,166 @@ async fn streams_sse_with_account_headers_zstd_bodies_and_raw_events() {
     assert_eq!(headers["content-encoding"], "zstd");
     assert!(!headers.contains_key("x-api-key") && !headers.contains_key("session-id"));
     let body = decoded_body(request);
-    assert_eq!(body["instructions"], "You are a helpful assistant.");
-    assert_eq!(body["input"], json!([{"role": "user", "content": [{"type": "input_text", "text": "Say hello"}]}]));
+    assert!(body.get("instructions").is_none());
+    let user = json!({"role": "user", "content": [{"type": "input_text", "text": "Say hello"}]});
+    assert_eq!(body["input"], json!([{"role": "developer", "content": "You are a helpful assistant."}, user]));
     assert_eq!((body["store"].clone(), body["tool_choice"].clone()), (json!(false), json!("auto")));
     assert_eq!(body["text"], json!({"verbosity": "low"}));
-    assert_eq!(body["reasoning"], json!({"effort": "none"}));
+    assert_eq!(body["reasoning"], json!({"effort": "none", "summary": "auto"}));
+}
+
+/// GPT-6.2 appends top-level `instructions` after `input`, so the system prompt goes first in `input`.
+#[tokio::test]
+async fn sends_the_system_prompt_as_a_leading_developer_item_instead_of_instructions() {
+    let payload = events("response.completed", "completed", None);
+    let server = RouteServer::start(move |_| sse_reply(&payload)).await;
+    let token = mock_token("acc");
+    let mut model = codex_model(&server.base_url);
+    model.id = "gpt-6.2-sol".into();
+    let terse = Context { system_prompt: Some("Be terse.".into()), ..context() };
+    let bare = Context { system_prompt: None, ..context() };
+    for context in [terse, bare] {
+        OpenAICodexResponses.stream(&model, &context, sse_options(&token)).result(&model).await;
+    }
+
+    let bodies: Vec<Value> = server.requests().iter().map(decoded_body).collect();
+    let user = json!({"role": "user", "content": [{"type": "input_text", "text": "Say hello"}]});
+    assert!(bodies.iter().all(|body| body.get("instructions").is_none()));
+    assert_eq!(bodies[0]["input"], json!([{"role": "developer", "content": "Be terse."}, user]));
+    assert_eq!(bodies[1]["input"], json!([user]));
+}
+
+/// Input items as roles, with `configuration_update` items shown with their effort.
+pub(super) fn summarize_input(body: &Value) -> Vec<String> {
+    let input = body["input"].as_array().cloned().unwrap_or_default();
+    input
+        .iter()
+        .map(|item| match item["type"].as_str() {
+            Some("configuration_update") => {
+                format!("configuration_update:{}", item["reasoning"]["effort"].as_str().unwrap_or_default())
+            }
+            kind => item["role"].as_str().or(kind).unwrap_or_default().to_string(),
+        })
+        .collect()
+}
+
+pub(super) fn mid_convo_effort_model(base_url: &str, id: &str) -> Model {
+    Model { id: id.into(), compat: Some(json!({"supportsMidConvoEffort": true})), ..codex_model(base_url) }
+}
+
+fn bare_context(messages: Vec<Message>) -> Context {
+    Context { system_prompt: None, messages, tools: Vec::new() }
+}
+
+/// Regressions for upstream #12269 (cache preservation) and #12361 (request-level starting effort).
+#[tokio::test]
+async fn reconstructs_the_initial_request_effort_and_emits_only_level_changes() {
+    let payload = events("response.completed", "completed", None);
+    let server = RouteServer::start(move |_| sse_reply(&payload)).await;
+    let token = mock_token("acc");
+    let model = mid_convo_effort_model(&server.base_url, "gpt-6.2-sol");
+    let mut messages = Vec::new();
+    for level in [ThinkingLevel::High, ThinkingLevel::High, ThinkingLevel::Low, ThinkingLevel::Low] {
+        messages.push(Message::user("Again"));
+        let options = StreamOptions { reasoning: Some(level), ..sse_options(&token) };
+        let reply = OpenAICodexResponses.stream(&model, &bare_context(messages.clone()), options).result(&model).await;
+        assert_eq!(reply.provider_thinking_level.as_deref(), Some(level.as_str()));
+        messages.push(Message::Assistant(reply));
+    }
+
+    let bodies: Vec<Value> = server.requests().iter().map(decoded_body).collect();
+    let reasoning: Vec<Value> = bodies.iter().map(|body| body["reasoning"].clone()).collect();
+    assert_eq!(reasoning, vec![json!({"effort": "high", "summary": "auto"}); 4]);
+    let inputs: Vec<Vec<String>> = bodies.iter().map(summarize_input).collect();
+    assert_eq!(
+        inputs,
+        [
+            vec!["user"],
+            vec!["user", "assistant", "user"],
+            vec!["user", "assistant", "user", "assistant", "user", "configuration_update:low"],
+            vec!["user", "assistant", "user", "assistant", "user", "configuration_update:low", "assistant", "user"],
+        ]
+    );
+}
+
+#[tokio::test]
+async fn uses_only_retained_replies_from_the_requested_model_to_establish_the_baseline() {
+    let payload = events("response.completed", "completed", None);
+    let server = RouteServer::start(move |_| sse_reply(&payload)).await;
+    let token = mock_token("acc");
+    let model = mid_convo_effort_model(&server.base_url, "gpt-6-sol");
+    let other = mid_convo_effort_model(&server.base_url, "gpt-6-luna");
+    let user = Message::user("Again");
+    let level = |level| StreamOptions { reasoning: Some(level), ..sse_options(&token) };
+    let first = OpenAICodexResponses
+        .stream(&other, &bare_context(vec![user.clone()]), level(ThinkingLevel::Low))
+        .result(&other)
+        .await;
+    let history = vec![user.clone(), Message::Assistant(first), user.clone()];
+    let second = OpenAICodexResponses
+        .stream(&model, &bare_context(history.clone()), level(ThinkingLevel::High))
+        .result(&model)
+        .await;
+    // Resume from serialized history, then simulate compaction dropping both replies.
+    let resumed = [history, vec![Message::Assistant(second), user.clone()]].concat();
+    let resumed: Vec<Message> = serde_json::from_value(serde_json::to_value(&resumed).unwrap()).unwrap();
+    for messages in [resumed, vec![user]] {
+        OpenAICodexResponses.stream(&model, &bare_context(messages), level(ThinkingLevel::Low)).result(&model).await;
+    }
+
+    let bodies: Vec<Value> = server.requests().iter().map(decoded_body).collect();
+    let reasoning: Vec<Value> = bodies.iter().map(|body| body["reasoning"].clone()).collect();
+    let expected = ["low", "high", "high", "low"].map(|effort| json!({"effort": effort, "summary": "auto"}));
+    assert_eq!(reasoning, expected);
+}
+
+#[tokio::test]
+async fn sends_the_off_level_an_omitted_reasoning_option_as_the_request_baseline() {
+    let payload = events("response.completed", "completed", None);
+    let server = RouteServer::start(move |_| sse_reply(&payload)).await;
+    let mut model = mid_convo_effort_model(&server.base_url, "gpt-6-sol");
+    model.thinking_level_map = Some([("off".to_string(), Some("none".to_string()))].into_iter().collect());
+    let context = bare_context(vec![Message::user("Say hello")]);
+    let result = OpenAICodexResponses.stream(&model, &context, sse_options(&mock_token("acc"))).result(&model).await;
+
+    assert_eq!(result.provider_thinking_level.as_deref(), Some("none"));
+    let body = decoded_body(&server.requests()[0]);
+    assert_eq!(body["reasoning"], json!({"effort": "none", "summary": "auto"}));
+    assert_eq!(summarize_input(&body), ["user"]);
+}
+
+#[tokio::test]
+async fn sends_thinking_levels_as_reasoning_effort_without_supports_mid_convo_effort() {
+    let payload = events("response.completed", "completed", None);
+    let server = RouteServer::start(move |_| sse_reply(&payload)).await;
+    let model = Model { id: "gpt-5.6-sol".into(), ..codex_model(&server.base_url) };
+    let context = bare_context(vec![Message::user("Say hello")]);
+    let options = StreamOptions { reasoning: Some(ThinkingLevel::High), ..sse_options(&mock_token("acc")) };
+    let result = OpenAICodexResponses.stream(&model, &context, options).result(&model).await;
+
+    assert_eq!(result.provider_thinking_level, None);
+    let body = decoded_body(&server.requests()[0]);
+    assert_eq!(body["reasoning"], json!({"effort": "high", "summary": "auto"}));
+    assert_eq!(summarize_input(&body), ["user"]);
+}
+
+#[tokio::test]
+async fn sends_max_tokens_as_max_output_tokens_unless_the_model_opts_out() {
+    let payload = events("response.completed", "completed", None);
+    let server = RouteServer::start(move |_| sse_reply(&payload)).await;
+    let token = mock_token("acc");
+    let model = Model { id: "gpt-6.2-sol".into(), ..codex_model(&server.base_url) };
+    let opted_out = Model { compat: Some(json!({"supportsMaxOutputTokens": false})), ..model.clone() };
+    let context = bare_context(vec![Message::user("Say hello")]);
+    for (model, max_tokens) in [(&model, 5000), (&model, 4), (&opted_out, 5000)] {
+        let options = StreamOptions { max_tokens: Some(max_tokens), ..sse_options(&token) };
+        OpenAICodexResponses.stream(model, &context, options).result(model).await;
+    }
+
+    let bodies: Vec<Value> = server.requests().iter().map(decoded_body).collect();
+    assert_eq!(bodies[0]["max_output_tokens"], 5000);
+    assert_eq!(bodies[1]["max_output_tokens"], 16);
+    assert!(bodies[2].get("max_output_tokens").is_none());
 }
 
 #[tokio::test]

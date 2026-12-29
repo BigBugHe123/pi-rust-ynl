@@ -15,6 +15,7 @@ use pi_tui::{
 use serde_json::Value;
 
 use super::components::ThemedText;
+use super::components::slot_panel::SlotWidth;
 use super::extension_ui::UiMirror;
 use super::mode::InteractiveMode;
 use super::widget_stack::{SharedWidgetStack, WidgetStack};
@@ -61,6 +62,7 @@ pub(super) fn dispose(js: &SharedJs) {
 /// Extension UI state of the mode.
 #[derive(Default)]
 pub(super) struct ExtensionUiState {
+    pub message_patches: super::message_patches::MessagePatches,
     pub mirror: Arc<UiMirror>,
     widgets_above: Vec<(String, Mounted)>,
     widgets_below: Vec<(String, Mounted)>,
@@ -70,13 +72,24 @@ pub(super) struct ExtensionUiState {
     next_generation: u64,
     footer: Option<Mounted>,
     header: Option<Mounted>,
+    /// Side panel to the right of the transcript (fullscreen only).
+    side_panel: Option<Mounted>,
+    /// Width the side panel takes; the extension's `{ width }` or a share of the terminal.
+    side_panel_width: SlotWidth,
+    /// Bottom bar below the transcript/status area (fullscreen only).
+    bottom_bar: Option<Mounted>,
     pub editor: Option<SharedJs>,
+    pub editor_embeds_status: bool,
+    pub editor_status_frame: Option<(String, String)>,
+    pub editor_host: Option<pi_js::JsRef>,
     pub default_editor: Option<ComponentRef>,
     pub terminal_listener: Option<pi_tui::TuiListenerId>,
     pub working_message: Option<String>,
     pub working_indicator: Option<LoaderIndicatorOptions>,
     pub tool_invalidators: HashMap<String, Rc<dyn Fn()>>,
     pub shutdown_requested: bool,
+    /// The program `ctx.shutdown({ then })` starts in place of pi.
+    pub shutdown_next: Option<crate::platform::process::NextProgram>,
     /// Overlays of `custom()` calls whose `onHandle` received a handle, by overlay id.
     pub overlays: HashMap<u64, pi_tui::OverlayHandle>,
     /// Open `custom()` overlays and the function that removes each, in opening order. Reset
@@ -85,6 +98,8 @@ pub(super) struct ExtensionUiState {
     /// `addAutocompleteProvider` factories, applied in order over the built-in provider.
     pub autocomplete_factories: Vec<ComponentFactory>,
     pub autocomplete_base: Option<Rc<dyn pi_tui::AutocompleteProvider>>,
+    /// The chain of `autocomplete_factories`, also given to a custom editor.
+    pub autocomplete_chain: Option<Rc<crate::extensions::autocomplete::JsAutocompleteProvider>>,
 }
 
 impl ExtensionUiState {
@@ -333,6 +348,52 @@ impl InteractiveMode {
         self.request_render();
     }
 
+    pub(super) fn set_extension_side_panel(&self, factory: Option<ComponentFactory>, width: Option<usize>) {
+        self.extensions_state().side_panel_width = match width {
+            Some(width) => SlotWidth::Columns(width),
+            None => SlotWidth::default(),
+        };
+        if let Some(old) = self.extensions_state().side_panel.take() {
+            old.dispose();
+        }
+        self.ui.side_panel.borrow_mut().clear();
+        match factory {
+            Some(factory) => self.build_component("side_panel".into(), factory, |mode, js| {
+                let mounted = Mounted::js(js);
+                mode.ui.side_panel.borrow_mut().add_child(mounted.component.clone());
+                mode.extensions_state().side_panel = Some(mounted);
+            }),
+            None => drop(self.extensions_state().bump("side_panel")),
+        }
+        self.apply_slot_widths();
+        self.request_render();
+    }
+
+    /// Gives the side panel the width its extension asked for, or its share of the terminal. Runs
+    /// when a slot is set and when the terminal is resized.
+    pub(super) fn apply_slot_widths(&self) {
+        let columns = self.terminal.borrow().columns();
+        let width = self.state.borrow().extensions.side_panel_width;
+        let width = width.resolve(columns).min(columns.saturating_sub(1));
+        self.ui.side_panel_slot.borrow().set_width(width);
+    }
+
+    pub(super) fn set_extension_bottom_bar(&self, factory: Option<ComponentFactory>) {
+        if let Some(old) = self.extensions_state().bottom_bar.take() {
+            old.dispose();
+        }
+        self.ui.bottom_bar.borrow_mut().clear();
+        match factory {
+            Some(factory) => self.build_component("bottom_bar".into(), factory, |mode, js| {
+                let mounted = Mounted::js(js);
+                mode.ui.bottom_bar.borrow_mut().add_child(mounted.component.clone());
+                mode.extensions_state().bottom_bar = Some(mounted);
+            }),
+            None => drop(self.extensions_state().bump("bottom_bar")),
+        }
+        self.request_render();
+    }
+
     pub(super) fn invalidate_extension_tool(&self, tool_call_id: &str) {
         let invalidate = self.state.borrow().extensions.tool_invalidators.get(tool_call_id).cloned();
         if let Some(invalidate) = invalidate {
@@ -349,6 +410,8 @@ impl InteractiveMode {
         self.set_extension_terminal_input(false);
         self.set_extension_footer(None);
         self.set_extension_header(None);
+        self.set_extension_side_panel(None, None);
+        self.set_extension_bottom_bar(None);
         let keys: Vec<String> = {
             let state = &self.state.borrow().extensions;
             state.widgets_above.iter().chain(&state.widgets_below).map(|(key, _)| key.clone()).collect()
@@ -370,6 +433,7 @@ impl InteractiveMode {
         self.set_working_message(None);
         self.set_working_indicator(None);
         self.set_hidden_thinking_label(None);
+        self.set_message_patches(false, false);
         self.set_chat_style(crate::extension_ui::ChatStyle::default());
         self.request_render();
     }

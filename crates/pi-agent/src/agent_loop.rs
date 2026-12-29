@@ -7,7 +7,8 @@ use futures::StreamExt;
 use futures::future::BoxFuture;
 use pi_ai::{
     AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream, ClientIdentity, Context, Message, Model,
-    StopReason, StreamOptions, ThinkingLevel, ToolCall, ToolResultMessage, merge_client_identity, pi_attribution,
+    Partial, StopReason, StreamOptions, ThinkingLevel, ToolCall, ToolResultMessage, merge_client_identity,
+    pi_attribution,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -36,6 +37,8 @@ pub type AfterToolCallFn = Arc<
 /// Converts the transcript to provider messages before each request. The default
 /// drops `Message::Custom` entries; hosts map their custom roles to user messages.
 pub type ConvertToLlmFn = Arc<dyn Fn(&[Message]) -> Vec<Message> + Send + Sync>;
+/// The error text of a model's call naming a tool the turn does not have; `None`: `Tool <name> not found`.
+pub type MissingToolErrorFn = Arc<dyn Fn(&ToolCall) -> Option<String> + Send + Sync>;
 /// Tools that nested calls ([`crate::ToolContext::execute_tool`]) resolve against.
 pub type CallableToolsFn = Arc<dyn Fn() -> Vec<SharedTool> + Send + Sync>;
 /// Receives loop events in order; the loop awaits each before it goes on. For `MessageEnd`, a
@@ -100,6 +103,9 @@ pub struct AgentLoopConfig {
     pub get_follow_up_messages: Option<MessageSource>,
     pub before_tool_call: Option<BeforeToolCallFn>,
     pub after_tool_call: Option<AfterToolCallFn>,
+    /// The error text of a model's call naming a tool that is not in the context's tools, so the app can say where
+    /// such a tool is, as for a tool only other tools may call. The hooks do not run for the call.
+    pub missing_tool_error: Option<MissingToolErrorFn>,
     /// Rewrites the messages sent to the model, for example to compact old turns.
     pub transform_context: Option<TransformContextFn>,
     pub convert_to_llm: Option<ConvertToLlmFn>,
@@ -148,6 +154,7 @@ impl AgentLoopConfig {
             get_follow_up_messages: None,
             before_tool_call: None,
             after_tool_call: None,
+            missing_tool_error: None,
             transform_context: None,
             convert_to_llm: None,
             finish_turn: None,
@@ -168,6 +175,23 @@ pub async fn run_agent_loop(
     emit: EventSink,
     cancel: CancellationToken,
 ) -> Vec<Message> {
+    run_prompt_loop(prompts, context, config, emit, cancel, LoopOutput::RetainTranscript).await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LoopOutput {
+    RetainTranscript,
+    EventsOnly,
+}
+
+pub(crate) async fn run_prompt_loop(
+    prompts: Vec<Message>,
+    context: &mut AgentContext,
+    config: &AgentLoopConfig,
+    emit: EventSink,
+    cancel: CancellationToken,
+    output: LoopOutput,
+) -> Vec<Message> {
     let prompts = declare_tool_changes(context, prompts);
     emit(AgentEvent::AgentStart).await;
     emit(AgentEvent::TurnStart).await;
@@ -177,7 +201,7 @@ pub async fn run_agent_loop(
         context.messages.push(message.clone());
         new_messages.push(message);
     }
-    run_loop(context, &mut new_messages, config, &emit, &cancel).await;
+    run_loop(context, &mut new_messages, config, &emit, &cancel, output).await;
     new_messages
 }
 
@@ -189,6 +213,16 @@ pub async fn run_agent_loop_continue(
     emit: EventSink,
     cancel: CancellationToken,
 ) -> anyhow::Result<Vec<Message>> {
+    continue_loop(context, config, emit, cancel, LoopOutput::RetainTranscript).await
+}
+
+pub(crate) async fn continue_loop(
+    context: &mut AgentContext,
+    config: &AgentLoopConfig,
+    emit: EventSink,
+    cancel: CancellationToken,
+    output: LoopOutput,
+) -> anyhow::Result<Vec<Message>> {
     match context.messages.last() {
         None => anyhow::bail!("Cannot continue: no messages in context"),
         Some(Message::Assistant(_)) => anyhow::bail!("Cannot continue from message role: assistant"),
@@ -197,7 +231,7 @@ pub async fn run_agent_loop_continue(
     emit(AgentEvent::AgentStart).await;
     emit(AgentEvent::TurnStart).await;
     let mut new_messages = Vec::new();
-    run_loop(context, &mut new_messages, config, &emit, &cancel).await;
+    run_loop(context, &mut new_messages, config, &emit, &cancel, output).await;
     Ok(new_messages)
 }
 
@@ -214,8 +248,18 @@ async fn run_loop(
     initial_config: &AgentLoopConfig,
     emit: &EventSink,
     cancel: &CancellationToken,
+    output: LoopOutput,
 ) {
     let mut config = initial_config.clone();
+    // Public loops return the new messages. Agent discards that return value and
+    // can hand the run's vector directly to the final event.
+    let agent_end = |messages: &mut Vec<Message>| {
+        let messages = match output {
+            LoopOutput::RetainTranscript => messages.clone(),
+            LoopOutput::EventsOnly => std::mem::take(messages),
+        };
+        emit(AgentEvent::AgentEnd { messages })
+    };
     let mut last_turn: Option<(AssistantMessage, Vec<ToolResultMessage>)> = None;
     let mut explicit_continuation = false;
     // The user may have typed while the run was starting.
@@ -224,7 +268,7 @@ async fn run_loop(
         let mut has_more_tool_calls = true;
         while has_more_tool_calls || !pending.is_empty() {
             let mut prepared = Vec::new();
-            if let Some((message, tool_results)) = &last_turn {
+            if let Some((message, tool_results)) = &last_turn.take() {
                 if let Some(prepare) = config.prepare_next_turn.clone() {
                     let turn = AgentTurnContext { message, tool_results, context, new_messages };
                     if let Some(update) = prepare(turn, cancel.clone()).await {
@@ -253,12 +297,13 @@ async fn run_loop(
                 }
             }
 
-            let message = stream_assistant_response(context, &config, emit, cancel).await;
+            let message =
+                stream_assistant_response(context, &config, emit, cancel, output == LoopOutput::RetainTranscript).await;
             new_messages.push(Message::Assistant(message.clone()));
             if matches!(message.stop_reason, StopReason::Error | StopReason::Aborted) {
                 finish_turn(&config, &message, &[], context, new_messages, cancel).await;
                 emit(AgentEvent::TurnEnd { message: Message::Assistant(message), tool_results: Vec::new() }).await;
-                emit(AgentEvent::AgentEnd { messages: new_messages.clone() }).await;
+                agent_end(new_messages).await;
                 return;
             }
 
@@ -295,11 +340,11 @@ async fn run_loop(
                 new_messages.push(Message::Assistant(message.clone()));
                 finish_turn(&config, &message, &[], context, new_messages, cancel).await;
                 emit(AgentEvent::TurnEnd { message: Message::Assistant(message), tool_results: Vec::new() }).await;
-                emit(AgentEvent::AgentEnd { messages: new_messages.clone() }).await;
+                agent_end(new_messages).await;
                 return;
             }
             if decision == Some(AgentTurnDecision::End) || cancel.is_cancelled() {
-                emit(AgentEvent::AgentEnd { messages: new_messages.clone() }).await;
+                agent_end(new_messages).await;
                 return;
             }
             explicit_continuation = decision == Some(AgentTurnDecision::Continue);
@@ -323,7 +368,7 @@ async fn run_loop(
         }
         break;
     }
-    emit(AgentEvent::AgentEnd { messages: new_messages.clone() }).await;
+    agent_end(new_messages).await;
 }
 
 async fn finish_turn(
@@ -358,14 +403,20 @@ async fn stream_assistant_response(
     config: &AgentLoopConfig,
     emit: &EventSink,
     cancel: &CancellationToken,
+    keep_partial: bool,
 ) -> AssistantMessage {
-    let mut messages = context.messages.clone();
-    if let Some(transform) = &config.transform_context {
-        messages = transform(messages, cancel.clone()).await;
-    }
-    let messages = match &config.convert_to_llm {
-        Some(convert) => convert(&messages),
-        None => default_convert_to_llm(&messages),
+    let messages = match (&config.transform_context, &config.convert_to_llm) {
+        (None, None) => default_convert_to_llm(&context.messages),
+        (None, Some(convert)) => convert(&context.messages),
+        (Some(transform), convert) => {
+            let mut messages = transform(context.messages.clone(), cancel.clone()).await;
+            if let Some(convert) = convert {
+                convert(&messages)
+            } else {
+                messages.retain(|message| !matches!(message, Message::Custom(_)));
+                messages
+            }
+        }
     };
     // A transcript context reaches the provider as messages only: system messages carry the
     // prompt and the tool declarations.
@@ -397,44 +448,57 @@ async fn stream_assistant_response(
         None => pi_ai::stream(&config.model, &request, options),
     };
 
+    // The provider owns its request now. Don't hold another transcript throughout streaming.
+    drop(request);
     let mut added_partial = false;
+    let mut slot = PartialSlot { context, latest: None };
     while let Some(event) = response.next().await {
-        match &event {
+        match event {
             AssistantMessageEvent::Start { partial } => {
-                context.messages.push(Message::Assistant(partial.clone()));
+                let message = Message::Assistant(partial.into_message());
+                slot.context.messages.push(message.clone());
                 added_partial = true;
-                emit(AgentEvent::MessageStart { message: Message::Assistant(partial.clone()) }).await;
+                emit(AgentEvent::MessageStart { message }).await;
             }
-            AssistantMessageEvent::Done { message, .. } | AssistantMessageEvent::Error { error: message, .. } => {
-                let mut message = message.clone();
+            AssistantMessageEvent::Done { mut message, .. }
+            | AssistantMessageEvent::Error { error: mut message, .. } => {
                 // Record the requested level, whichever stream function answered.
                 message.thinking_level = Some(config.reasoning.unwrap_or(ThinkingLevel::Off));
-                return finish_response(context, message, added_partial, emit).await;
+                slot.latest = None;
+                return finish_response(slot.context, message, added_partial, emit).await;
             }
-            AssistantMessageEvent::TextStart { partial, .. }
-            | AssistantMessageEvent::TextDelta { partial, .. }
-            | AssistantMessageEvent::TextEnd { partial, .. }
-            | AssistantMessageEvent::ThinkingStart { partial, .. }
-            | AssistantMessageEvent::ThinkingDelta { partial, .. }
-            | AssistantMessageEvent::ThinkingEnd { partial, .. }
-            | AssistantMessageEvent::ToolcallStart { partial, .. }
-            | AssistantMessageEvent::ToolcallDelta { partial, .. }
-            | AssistantMessageEvent::ToolcallEnd { partial, .. } => {
-                if added_partial {
-                    let message = Message::Assistant(partial.clone());
-                    if let Some(last) = context.messages.last_mut() {
-                        *last = message.clone();
-                    }
-                    emit(AgentEvent::MessageUpdate { message, assistant_message_event: event.clone() }).await;
+            event => {
+                let Some(partial) = event.partial().filter(|_| added_partial) else { continue };
+                // The update shares the event's partial; nothing copies the message so far.
+                let message = Arc::clone(partial.message());
+                if keep_partial {
+                    slot.latest = Some(partial.clone());
                 }
+                emit(AgentEvent::MessageUpdate { message, assistant_message_event: event }).await;
             }
         }
     }
+    slot.latest = None;
     let mut message = AssistantMessage::empty(&config.model);
     message.stop_reason = if cancel.is_cancelled() { StopReason::Aborted } else { StopReason::Error };
     message.error_message = Some("Provider stream ended without a final event".into());
     message.thinking_level = Some(config.reasoning.unwrap_or(ThinkingLevel::Off));
-    finish_response(context, message, added_partial, emit).await
+    finish_response(slot.context, message, added_partial, emit).await
+}
+
+/// The context of a response. Public loops keep the newest partial in it when they are dropped
+/// while the response streams, so their callers can inspect it; the agent's own runs never do.
+struct PartialSlot<'a> {
+    context: &'a mut AgentContext,
+    latest: Option<Partial>,
+}
+
+impl Drop for PartialSlot<'_> {
+    fn drop(&mut self) {
+        if let (Some(partial), Some(last)) = (self.latest.take(), self.context.messages.last_mut()) {
+            *last = Message::Assistant(partial.into_message());
+        }
+    }
 }
 
 /// The assistant message of a request made after an abort, as providers report it.

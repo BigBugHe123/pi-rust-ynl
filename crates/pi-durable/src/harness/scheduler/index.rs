@@ -8,6 +8,7 @@ use std::ops::ControlFlow;
 use super::ownership::{Node, Overlay, Scope, TaskNode, Up};
 use super::run::not_due;
 use super::{IndexSizes, SchedState, cancellation_intent};
+use crate::harness::tool::gated_call;
 use crate::ids::{ConversationId, TaskId};
 use crate::types::{TaskRecord, TaskState, TaskStatus};
 
@@ -89,6 +90,7 @@ impl SchedState {
             self.runnable.remove(&id);
             self.finalize_checks.remove(&id);
             self.sleeping.remove(&id);
+            self.gate_wakes.remove(&id);
             self.settled.insert(id, node);
             // Before anything is dropped: the walk up to the task it held passes the ended tasks between them. Its chain
             // is loaded, as every commit that ends a task loads the chains of `unloaded` first.
@@ -126,16 +128,48 @@ impl SchedState {
             self.sleeping.insert(id);
         } else {
             self.sleeping.remove(&id);
+            self.gate_wakes.remove(&id);
         }
     }
 
-    /// Make every sleeping task whose time has come a reservation candidate.
-    pub fn wake_due(&mut self, now: f64) {
+    /// A sleeping record that cannot wake yet (`not_due`), unless a gate wake runs it before its time.
+    pub fn asleep(&self, record: &TaskRecord, now: f64) -> bool {
+        not_due(record, now) && !self.gate_wakes.contains(&record.id)
+    }
+
+    /// Wake a tool call parked before it runs (`gated_call`), so it resolves its tool again; other records are left
+    /// alone.
+    pub fn wake_gate(&mut self, record: &TaskRecord) {
+        if gated_call(record) {
+            self.gate_wakes.insert(record.id);
+            self.runnable.insert(record.id);
+        }
+    }
+
+    /// Wake every sleeping tool call parked before it runs: the registry changed.
+    pub fn wake_gates(&mut self) {
         for id in &self.sleeping {
-            if self.live.get(id).is_some_and(|record| !not_due(record, now)) {
+            if self.live.get(id).is_some_and(gated_call) {
+                self.gate_wakes.insert(*id);
                 self.runnable.insert(*id);
             }
         }
+    }
+
+    /// Pick up due tasks and keep the earliest remaining deadline from the same clock reading.
+    pub fn wake_due(&mut self, now: f64) -> Option<f64> {
+        let mut next: Option<f64> = None;
+        for id in &self.sleeping {
+            let Some(record) = self.live.get(id) else { continue };
+            if !not_due(record, now) {
+                self.runnable.insert(*id);
+            } else if !self.gate_wakes.contains(id)
+                && let TaskState::Sleeping { until, .. } = record.state
+            {
+                next = Some(next.map_or(until, |at| at.min(until)));
+            }
+        }
+        next
     }
 
     /// The nearest live task above ended ordinary work may be free now: one holding its outcome, or an aborting one.

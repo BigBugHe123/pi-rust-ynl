@@ -4,6 +4,7 @@
 
 mod archive;
 mod cli;
+mod cli_commands;
 mod config;
 mod git;
 mod install;
@@ -18,7 +19,7 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 
 use super::runner::{CommandRunner, CommandSpec, ProcessRunner};
-use super::{PackageManager, PackageManagerOptions};
+use super::{PackageManager, PackageManagerOptions, ProgressEvent};
 use crate::settings::{SettingsManager, SettingsOptions};
 
 /// Package entries from JSON, as settings store them.
@@ -68,6 +69,7 @@ pub struct MockRunner {
     pub calls: Mutex<Vec<Call>>,
     handler: Handler,
     git_env: Option<Vec<(String, String)>>,
+    pub failing_git: Mutex<Option<&'static str>>,
     /// With a delay, each command waits and the peak number running per program is kept.
     delay: Option<std::time::Duration>,
     active: Mutex<std::collections::HashMap<String, (usize, usize)>>,
@@ -84,7 +86,14 @@ impl MockRunner {
         delay: Option<std::time::Duration>,
     ) -> Arc<Self> {
         let calls = Mutex::new(Vec::new());
-        Arc::new(Self { calls, handler: Box::new(handler), git_env, delay, active: Mutex::default() })
+        Arc::new(Self {
+            calls,
+            handler: Box::new(handler),
+            git_env,
+            failing_git: Mutex::default(),
+            delay,
+            active: Mutex::default(),
+        })
     }
 
     pub fn delayed(
@@ -122,6 +131,9 @@ impl MockRunner {
     async fn dispatch(&self, kind: CallKind, spec: &CommandSpec) -> anyhow::Result<String> {
         self.calls.lock().unwrap().push(Call { kind, spec: spec.clone() });
         if let Some(env) = self.git_env.as_ref().filter(|_| spec.program == "git") {
+            if *self.failing_git.lock().unwrap() == spec.args.first().map(String::as_str) {
+                anyhow::bail!("{} failed with code 1", spec.display());
+            }
             let mut spec = spec.clone();
             spec.env.extend(env.iter().cloned());
             let output = ProcessRunner::default().capture(&spec).await;
@@ -226,6 +238,13 @@ pub fn fake_npm_package(root: &Path, name: &str, version: &str, files: &[(&str, 
 pub fn install_root(argv: &[String]) -> Option<PathBuf> {
     let index = argv.iter().position(|arg| arg == "--prefix" || arg == "--cwd")?;
     argv.get(index + 1).map(PathBuf::from)
+}
+
+pub fn record_events(manager: &PackageManager) -> Arc<Mutex<Vec<ProgressEvent>>> {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    manager.set_progress_callback(Some(Arc::new(move |event| sink.lock().unwrap().push(event.clone()))));
+    events
 }
 
 pub fn git_available() -> bool {

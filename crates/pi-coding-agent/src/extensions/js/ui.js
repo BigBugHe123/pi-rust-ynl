@@ -1,9 +1,10 @@
 // `ctx.ui` (upstream `ExtensionUIContext`). Dialogs and plain calls go to the Rust `ExtensionUi`
 // of the session `target`; component factories stay here and Rust creates their components by id
 // when the TUI shows them (`createComponent`).
-import { KeybindingsManager, setKeybindings, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
-import { call, callAsync, invokeCallback, optional, registerCallback, releaseCallback, signalId } from "./bridge.js";
+import { Editor, KeybindingsManager, setKeybindings, truncateToWidth, TUI_KEYBINDINGS, TuiAltScreen, TuiMainScreen } from "@earendil-works/pi-tui";
+import { call, callAsync, invokeCallback, optional, registerCallback, releaseCallback, signalFor, signalId } from "./bridge.js";
 import { currentTheme, getEditorTheme, themeByName } from "./theme.js";
+import { transcriptFor } from "./transcript.js";
 
 /** Key of the hidden third `notify` argument: the extension path for `notification` events. */
 export const NOTIFY_SOURCE = Symbol("notifySource");
@@ -22,30 +23,61 @@ export function releaseFactory(id) {
 	factories.delete(id);
 }
 
-/** The `tui` argument of component factories: rendering requests go to the Rust TUI. */
+const tuiHandles = new Map();
+
+/** The same TUI reference follows the session through regular/fullscreen switches. */
 function tuiHandle(target) {
-	return {
-		requestRender: (force) => call("ui.requestRender", target, Boolean(force)),
-		stop: () => call("ui.stop", target),
-		start: () => call("ui.start", target),
-		get terminal() {
-			const [columns, rows] = call("ui.terminalSize", target);
-			return { columns, rows, get width() {
-				return columns;
-			}, get height() {
-				return rows;
-			} };
-		},
+	if (tuiHandles.has(target)) return tuiHandles.get(target);
+	const terminal = {
 		get columns() {
 			return call("ui.terminalSize", target)[0];
 		},
 		get rows() {
 			return call("ui.terminalSize", target)[1];
 		},
+		get width() {
+			return this.columns;
+		},
+		get height() {
+			return this.rows;
+		},
+		write(data) {
+			call("ui.writeTerminal", target, String(data), null);
+		},
+	};
+	const handle = {
+		terminal,
+		flash(message, durationMs) {
+			call("ui.flash", target, message, durationMs ?? null);
+		},
+		get children() {
+			return transcriptFor(target).children;
+		},
+		getShowHardwareCursor: () => call("ui.getShowHardwareCursor", target),
+		setShowHardwareCursor(enabled) {
+			call("ui.setShowHardwareCursor", target, Boolean(enabled));
+		},
+		invalidate() {
+			call("ui.invalidate", target);
+		},
+		requestRender: (force) => call("ui.requestRender", target, Boolean(force)),
+		stop: () => call("ui.stop", target),
+		start: () => call("ui.start", target),
+		get columns() {
+			return terminal.columns;
+		},
+		get rows() {
+			return terminal.rows;
+		},
 		get mode() {
 			return call("ui.tuiMode", target);
 		},
 	};
+	const proxy = new Proxy(handle, {
+		getPrototypeOf: () => (handle.mode === "fullscreen" ? TuiAltScreen : TuiMainScreen).prototype,
+	});
+	tuiHandles.set(target, proxy);
+	return proxy;
 }
 
 let keybindings;
@@ -84,11 +116,21 @@ export async function createComponent(id, target, extra) {
 
 /** Wire a custom editor to the app like upstream `setCustomEditorComponent`: its submit, change,
  * escape, Ctrl+D, paste, and app actions reach the Rust TUI. */
-function attachEditor(editor, target) {
+async function attachEditor(editor, target) {
 	if (!editor) return editor;
+	await transcriptFor(target).mount(editor);
 	const send = (kind, value) => call("ui.editorEvent", target, kind, value ?? null);
 	editor.onSubmit = (text) => send("submit", text);
-	editor.onChange = (text) => send("change", text);
+	editor.onChange = (text) => send("change", editor.getExpandedText?.() ?? text);
+	editor.setAutocompleteProvider?.(baseAutocomplete(target));
+	if (editor.embedWorkingStatus === true && typeof editor.setWorkingStatusIndicator === "function") {
+		editor.__piWorkingStatus = (frame) => {
+			editor.setWorkingStatusIndicator(frame ? {
+				renderInBorder: (width) => truncateToWidth(frame.line, width, ""),
+				renderSpinnerInBorder: (width) => truncateToWidth(frame.spinner, width, ""),
+			} : undefined);
+		};
+	}
 	if (editor.actionHandlers instanceof Map) {
 		editor.onEscape ??= () => send("escape");
 		editor.onCtrlD ??= () => send("ctrlD");
@@ -99,6 +141,33 @@ function attachEditor(editor, target) {
 		}
 	}
 	return editor;
+}
+
+// Only the bundled Editor shares the native editor's snapshot format. Other
+// components receive plain text with the paste markers already expanded.
+export function getEditorDraft(editor) {
+	if (!(editor instanceof Editor)) return null;
+	const frame = ({ state, pastes, pasteCounter }) => ({ ...state, pastes: [...pastes], pasteCounter });
+	return { current: frame(editor), undo: editor.undoStack.stack.map(frame) };
+}
+
+export function setEditorDraft(editor, text, draft) {
+	if (!draft || !(editor instanceof Editor)) {
+		editor.setText(text);
+		return;
+	}
+	const { current, undo } = draft;
+	const raw = current.lines.join("\n");
+	editor.setText(raw);
+	if (editor.getText() !== raw) return;
+	editor.pastes = new Map(current.pastes);
+	editor.pasteCounter = current.pasteCounter;
+	editor.state.cursorLine = current.cursorLine;
+	editor.setCursorCol(current.cursorCol);
+	editor.undoStack.clear();
+	for (const { pastes, pasteCounter, ...state } of undo) {
+		editor.undoStack.push({ state, pastes: new Map(pastes), pasteCounter });
+	}
 }
 
 function footerData(target) {
@@ -169,6 +238,7 @@ export function createUiContext(target, prompt) {
 						overlayOptions: overlay,
 						handleKey,
 						blocked: options?.blocked ?? null,
+						signal: signalId(options?.signal),
 					});
 					if (handleKey !== undefined) releaseCallback(handleKey);
 					return optional(result);
@@ -192,7 +262,10 @@ export function createUiContext(target, prompt) {
 		setWorkingMessage: (message) => call("ui.setWorkingMessage", target, message ?? null),
 		setWorkingVisible: (visible) => call("ui.setWorkingVisible", target, Boolean(visible)),
 		setWorkingIndicator: (options) => call("ui.setWorkingIndicator", target, options ?? null),
-		setHiddenThinkingLabel: (label) => call("ui.setHiddenThinkingLabel", target, label ?? null),
+		setHiddenThinkingLabel(label) {
+			transcriptFor(target).resetThinkingLabels();
+			call("ui.setHiddenThinkingLabel", target, label ?? null);
+		},
 		setChatStyle: (options) => call("ui.setChatStyle", target, options ?? null),
 		setWidget: (key, content, options) => {
 			const placement = options?.placement ?? null;
@@ -203,6 +276,9 @@ export function createUiContext(target, prompt) {
 		},
 		setFooter: (factory) => factoryCall("ui.setFooter", "footer", factory),
 		setHeader: (factory) => factoryCall("ui.setHeader", "header", factory),
+		setSidePanel: (factory, options) =>
+			factoryCall("ui.setSidePanel", "sidePanel", factory, options ?? null),
+		setBottomBar: (factory) => factoryCall("ui.setBottomBar", "bottomBar", factory),
 		setTitle: (title) => call("ui.setTitle", target, String(title)),
 		writeTerminal: (data, options) => call("ui.writeTerminal", target, String(data), options ?? null),
 		pasteToEditor: (text) => call("ui.pasteToEditor", target, String(text)),
@@ -211,6 +287,7 @@ export function createUiContext(target, prompt) {
 		addAutocompleteProvider: (factory) => factoryCall("ui.addAutocompleteProvider", "autocomplete", factory),
 		setEditorComponent: (factory) => {
 			editorFactory = factory;
+			if (factory === undefined) transcriptFor(target).unmount();
 			return factoryCall("ui.setEditorComponent", "editor", factory);
 		},
 		getEditorComponent: () => editorFactory,
@@ -249,9 +326,10 @@ function overlayHandle(target, id) {
 /** The built-in provider as the `current` of the first `addAutocompleteProvider` factory. */
 function baseAutocomplete(target) {
 	return {
-		getSuggestions: async (lines, cursorLine, cursorCol, options) =>
-			optional(await callAsync("ui.autocompleteBase", target, lines, cursorLine, cursorCol, Boolean(options?.force))) ??
-			null,
+		getSuggestions: async (lines, cursorLine, cursorCol, options) => {
+			const args = [lines, cursorLine, cursorCol, Boolean(options?.force), signalId(options?.signal) ?? null];
+			return optional(await callAsync("ui.autocompleteBase", target, ...args)) ?? null;
+		},
 		applyCompletion: (lines, cursorLine, cursorCol, item, prefix) =>
 			call("ui.autocompleteApply", lines, cursorLine, cursorCol, item, prefix),
 		shouldTriggerFileCompletion: (lines, cursorLine, cursorCol) =>
@@ -270,12 +348,33 @@ export function autocompleteChain(target, ids) {
 		provider = entry.factory(provider) ?? provider;
 		for (const trigger of provider.triggerCharacters ?? []) triggers.add(trigger);
 	}
-	return { provider, triggerCharacters: [...triggers] };
+	const triggerCharacters = [...triggers];
+	if (triggerCharacters.length > 0) provider.triggerCharacters = triggerCharacters;
+	return { provider, triggerCharacters };
 }
 
-/** Called by Rust with a chain from `autocompleteChain`. */
-export async function autocomplete(chain, method, args) {
+/** Called by Rust: give a custom editor the chain, as upstream `setupAutocompleteProvider` does. Upstream's editor closes
+ * its list then, and nothing asks again before the next key, so a list that is open or loading is asked of the chain. */
+export function setEditorAutocomplete(editor, chain) {
+	const pending = editor.autocompletePending;
+	const open = editor.autocompleteState && { force: editor.autocompleteState === "force", explicitTab: false };
+	const selected = editor.autocompleteList?.getSelectedItem?.()?.value;
+	editor.setAutocompleteProvider?.(chain.provider);
+	const request = pending ?? open;
+	if (!request || typeof editor.requestAutocomplete !== "function") return;
+	editor.requestAutocomplete(request);
+	if (selected === undefined) return;
+	// Keep the row the user moved to.
+	void editor.autocompleteRequestTask?.then(() => {
+		const index = editor.autocompleteList?.filteredItems?.findIndex((item) => item.value === selected) ?? -1;
+		if (index > 0) editor.autocompleteList.setSelectedIndex(index);
+	});
+}
+
+/** Called by Rust with a chain from `autocompleteChain`; `signal` is the id of the signal of a `getSuggestions` call. */
+export async function autocomplete(chain, method, args, signal) {
 	const provider = chain.provider;
+	if (method === "getSuggestions") args[3].signal = signalFor(signal);
 	if (typeof provider[method] !== "function") return null;
 	return (await provider[method](...args)) ?? null;
 }

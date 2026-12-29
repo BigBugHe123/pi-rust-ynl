@@ -1,3 +1,4 @@
 /target
 THIRD-PARTY-LICENSES.md
 .DS_Store
+__pycache__/

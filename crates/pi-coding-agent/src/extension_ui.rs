@@ -19,6 +19,8 @@ pub struct AutocompleteRequest {
     pub cursor_line: usize,
     pub cursor_col: usize,
     pub force: bool,
+    /// Aborted when the caller no longer needs the suggestions.
+    pub signal: pi_tui::autocomplete::AbortSignal,
 }
 
 /// The run mode an extension sees as `ctx.mode`.
@@ -117,6 +119,7 @@ pub struct WorkingIndicatorOptions {
 pub struct ChatStyle {
     /// Drawn before the first line of each user message; the other lines get the same indent.
     pub user_prefix: Option<String>,
+    pub user_message_style: Option<UserMessageStyle>,
     /// Drawn before the first line of the text of each assistant message.
     pub assistant_prefix: Option<String>,
     /// Finished thinking blocks show the hidden thinking label; the block being written shows.
@@ -127,6 +130,15 @@ pub struct ChatStyle {
     pub editor_border_color: Option<EditorBorderColor>,
     /// The frame around the editor text; `None` leaves it to `rounded_editor`.
     pub prompt_layout: Option<PromptLayout>,
+    pub prompt_metadata: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UserMessageStyle {
+    Framed,
+    FramedCopyFriendly,
+    Compact,
+    Labeled,
 }
 
 /// An editor border color: a theme color token or a `#rrggbb` color.
@@ -155,26 +167,40 @@ pub enum PromptLayout {
     Caret,
     /// A caret box after a blank line, with plain border rules in the theme border color.
     Harbor,
+    Rail,
+    SpacedRail,
+    Spaced,
 }
 
 impl ChatStyle {
-    /// The style of `setChatStyle(options)`: `{ userPrefix, assistantPrefix, collapseThinking,
-    /// roundedEditor, editorBorderColor, promptLayout }`; missing or invalid fields keep pi's look.
+    /// The style of `setChatStyle(options)`: `{ userPrefix, userMessageStyle, assistantPrefix, collapseThinking,
+    /// roundedEditor, editorBorderColor, promptLayout, promptMetadata }`; invalid fields keep pi's look.
     pub fn from_json(options: &Value) -> Self {
         let prefix = |key: &str| options[key].as_str().filter(|text| !text.is_empty()).map(str::to_string);
         let prompt_layout = match options["promptLayout"].as_str() {
             Some("frame") => Some(PromptLayout::Frame),
             Some("caret") => Some(PromptLayout::Caret),
             Some("harbor") => Some(PromptLayout::Harbor),
+            Some("rail") => Some(PromptLayout::Rail),
+            Some("spaced-rail") => Some(PromptLayout::SpacedRail),
+            Some("spaced") => Some(PromptLayout::Spaced),
             _ => None,
         };
         Self {
             user_prefix: prefix("userPrefix"),
+            user_message_style: match options["userMessageStyle"].as_str() {
+                Some("framed") => Some(UserMessageStyle::Framed),
+                Some("framed-copy-friendly") => Some(UserMessageStyle::FramedCopyFriendly),
+                Some("compact") => Some(UserMessageStyle::Compact),
+                Some("labeled") => Some(UserMessageStyle::Labeled),
+                _ => None,
+            },
             assistant_prefix: prefix("assistantPrefix"),
             collapse_thinking: options["collapseThinking"].as_bool() == Some(true),
             rounded_editor: options["roundedEditor"].as_bool() == Some(true),
             editor_border_color: options["editorBorderColor"].as_str().and_then(EditorBorderColor::parse),
             prompt_layout,
+            prompt_metadata: prefix("promptMetadata").filter(|text| !text.contains(['\r', '\n'])),
         }
     }
 }
@@ -226,6 +252,8 @@ pub trait ExtensionUi: Send + Sync {
     fn set_hidden_thinking_label(&self, _label: Option<&str>) {}
 
     fn set_chat_style(&self, _style: ChatStyle) {}
+    /// Which built-in message components an extension has patched in JavaScript.
+    fn set_message_patches(&self, _user: bool, _assistant: bool) {}
 
     fn get_all_themes(&self) -> Vec<ThemeInfo> {
         Vec::new()
@@ -285,12 +313,34 @@ pub trait ExtensionUi: Send + Sync {
     /// Replace (or restore with `None`) the input editor.
     fn set_editor_component(&self, _factory: Option<ComponentFactory>) {}
 
+    /// Set (or clear with `None`) a side panel to the right of the transcript (fullscreen only).
+    /// `width` is a column count; `None` takes a share of the terminal width.
+    /// In regular mode the component is built but not shown; it is disposed when cleared.
+    fn set_side_panel(&self, _factory: Option<ComponentFactory>, _width: Option<usize>) {}
+
+    /// Set (or clear with `None`) a bottom bar below the transcript/status area (fullscreen only).
+    /// In regular mode the component is built but not shown; it is disposed when cleared.
+    fn set_bottom_bar(&self, _factory: Option<ComponentFactory>) {}
+
     /// Wrap the editor's autocomplete provider; the factory receives the current one.
     fn add_autocomplete_provider(&self, _factory: ComponentFactory) {}
 
     /// Whether extensions listen to raw terminal input (`onTerminalInput`); pass input to
     /// [`crate::extensions::ExtensionRunner::terminal_input`] while enabled.
     fn set_terminal_input_listening(&self, _listening: bool) {}
+
+    /// Brief message over the fullscreen viewport.
+    fn flash(&self, _message: &str, _duration: Option<Duration>) {}
+
+    /// Live cursor visibility for component factories, independent of saved settings.
+    fn show_hardware_cursor(&self) -> bool {
+        false
+    }
+
+    fn set_show_hardware_cursor(&self, _enabled: bool) {}
+
+    /// Drop cached component renders without scheduling a frame.
+    fn invalidate(&self) {}
 
     /// Render extension components again (`tui.requestRender()`).
     fn request_render(&self, _force: bool) {}
@@ -346,6 +396,9 @@ pub trait ExtensionUi: Send + Sync {
 
     /// A tool renderer asked to draw the row of `tool_call_id` again (`context.invalidate()`).
     fn invalidate_tool(&self, _tool_call_id: &str) {}
+
+    /// Resolve tool renderers again for the visible transcript.
+    fn refresh_tool_renderers(&self) {}
 
     /// Run pi's OAuth login dialog for `provider` (`auth.login` of native extensions): `Ok(true)`
     /// after a login, `Ok(false)` when the user cancels it.

@@ -22,12 +22,20 @@ use crate::extension_ui::{
 use crate::extensions::{ComponentFactory, CustomRequest};
 use crate::interactive_components::{ExternalEditorResult, edit_in_external_editor};
 
+#[derive(Default)]
+struct CursorState {
+    enabled: bool,
+    pending: usize,
+}
+
 /// UI state extensions read without waiting for the UI thread.
 #[derive(Default)]
 pub(super) struct UiMirror {
     pub editor_text: Mutex<String>,
+    pub editor_event_pending: AtomicBool,
     pub tools_expanded: AtomicBool,
     pub fullscreen: AtomicBool,
+    cursor: Mutex<CursorState>,
     pub size: Mutex<(u16, u16)>,
     pub git_branch: Mutex<Option<String>>,
     pub statuses: Mutex<BTreeMap<String, String>>,
@@ -52,6 +60,17 @@ impl UiMirror {
 
     fn overlay(&self, id: u64) -> Option<super::extension_overlay::OverlayMirror> {
         lock(&self.overlays).get(&id).cloned()
+    }
+
+    pub fn sync_cursor(&self, enabled: bool) {
+        let mut cursor = lock(&self.cursor);
+        if cursor.pending == 0 {
+            cursor.enabled = enabled;
+        }
+    }
+
+    pub fn editor_text(&self) -> String {
+        lock(&self.editor_text).clone()
     }
 
     pub fn set_editor_text(&self, text: &str) {
@@ -97,7 +116,7 @@ fn run_state_name(state: ProgramState) -> &'static str {
 }
 
 impl InteractiveMode {
-    /// Copy the footer's token, cost, and context numbers and the program state into `mirror`.
+    /// Copy the built-in footer data and program state into `mirror`.
     pub(super) fn sync_run_footer(&self, mirror: &UiMirror) {
         let Ok(mut footer) = self.footer.try_borrow_mut() else { return };
         let snapshot = footer.snapshot();
@@ -112,6 +131,13 @@ impl InteractiveMode {
             "contextTokens": snapshot.context.as_ref().and_then(|usage| usage.tokens),
             "contextWindow": snapshot.context_window,
             "contextPercent": snapshot.context_percent(),
+            "autoCompact": snapshot.auto_compact,
+            "cacheHitRate": snapshot.cache_hit_rate,
+            "subscription": snapshot.subscription,
+            "fastMode": snapshot.fast,
+            "fastModeAvailable": snapshot.fast_available,
+            "routedModel": snapshot.routed.as_ref().map(|(id, level)| json!({"id": id, "thinkingLevel": level})),
+            "authProvider": snapshot.auth_provider,
         });
         let state = self.program_status.borrow().status(None).state;
         mirror.set_run_footer(stats, run_state_name(state));
@@ -264,7 +290,7 @@ impl ExtensionUi for TuiExtensionUi {
     }
 
     fn get_editor_text(&self) -> String {
-        lock(&self.mirror.editor_text).clone()
+        self.mirror.editor_text()
     }
 
     fn set_working_message(&self, message: Option<&str>) {
@@ -278,6 +304,10 @@ impl ExtensionUi for TuiExtensionUi {
 
     fn set_working_indicator(&self, options: Option<WorkingIndicatorOptions>) {
         self.run(move |mode| mode.set_working_indicator(options));
+    }
+
+    fn set_message_patches(&self, user: bool, assistant: bool) {
+        self.run(move |mode| mode.set_message_patches(user, assistant));
     }
 
     fn set_chat_style(&self, style: ChatStyle) {
@@ -379,8 +409,43 @@ impl ExtensionUi for TuiExtensionUi {
         self.run(move |mode| mode.set_custom_editor(factory));
     }
 
+    fn set_side_panel(&self, factory: Option<ComponentFactory>, width: Option<usize>) {
+        self.run(move |mode| mode.set_extension_side_panel(factory, width));
+    }
+
+    fn set_bottom_bar(&self, factory: Option<ComponentFactory>) {
+        self.run(move |mode| mode.set_extension_bottom_bar(factory));
+    }
+
     fn set_terminal_input_listening(&self, listening: bool) {
         self.run(move |mode| mode.set_extension_terminal_input(listening));
+    }
+
+    fn flash(&self, message: &str, duration: Option<std::time::Duration>) {
+        let message = message.to_owned();
+        self.run(move |mode| mode.tui().flash(&message, duration));
+    }
+
+    fn show_hardware_cursor(&self) -> bool {
+        lock(&self.mirror.cursor).enabled
+    }
+
+    fn set_show_hardware_cursor(&self, enabled: bool) {
+        // A factory can read the value back before the UI thread drains the event.
+        let mirror = self.mirror.clone();
+        {
+            let mut cursor = lock(&mirror.cursor);
+            cursor.enabled = enabled;
+            cursor.pending += 1;
+        }
+        self.run(move |mode| {
+            mode.tui().set_show_hardware_cursor(enabled);
+            lock(&mirror.cursor).pending -= 1;
+        });
+    }
+
+    fn invalidate(&self) {
+        self.run(|mode| mode.tui().invalidate());
     }
 
     fn request_render(&self, force: bool) {
@@ -457,10 +522,15 @@ impl ExtensionUi for TuiExtensionUi {
         }
         let (kind, value) = (kind.to_string(), value.map(str::to_string));
         self.run(move |mode| mode.handle_custom_editor_event(&kind, value));
+        self.mirror.editor_event_pending.store(true, Ordering::Release);
     }
 
     fn editor_actions(&self) -> Vec<String> {
         lock(&self.mirror.editor_actions).clone()
+    }
+
+    fn refresh_tool_renderers(&self) {
+        self.run(|mode| mode.refresh_tool_renderers());
     }
 
     fn invalidate_tool(&self, tool_call_id: &str) {

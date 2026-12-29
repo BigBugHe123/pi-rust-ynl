@@ -61,7 +61,8 @@ pub struct ToolRendererInfo {
 }
 
 /// The upstream `ToolRenderContext` fields a renderer receives, without its functions.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct ToolRenderRequest {
     pub tool_call_id: String,
     pub args: Value,
@@ -139,6 +140,8 @@ impl ExtensionRunner {
                     warnings.push(message);
                     continue;
                 }
+                // The built-in action keeps the key while the editor has text.
+                Some((_, _, false)) if shortcut.needs_empty_editor() => {}
                 Some((_, action, false)) => warnings.push(format!(
                     "Extension shortcut conflict: '{}' is built-in shortcut for {action} and {path}. Using {path}.",
                     shortcut.shortcut
@@ -158,12 +161,18 @@ impl ExtensionRunner {
     }
 
     /// Run the shortcut `data` matches, if any, without waiting for its handler.
-    pub fn dispatch_shortcut(&self, data: &str) -> bool {
+    pub fn dispatch_shortcut(&self, data: &str, editor_is_empty: impl Fn() -> bool) -> bool {
+        if self.registry().shortcuts.is_empty() {
+            return false;
+        }
         let (shortcuts, _) = self.shortcuts();
         let Some(shortcut) = shortcuts.into_iter().find(|shortcut| pi_tui::matches_key(data, &shortcut.shortcut))
         else {
             return false;
         };
+        if shortcut.needs_empty_editor() && !editor_is_empty() {
+            return false;
+        }
         let runner = self.this();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move { runner.run_shortcut(&shortcut.extension_path, &shortcut.shortcut).await });
@@ -200,6 +209,25 @@ impl ExtensionRunner {
     pub async fn command_completions(&self, name: &str, prefix: &str) -> Option<Vec<Value>> {
         let result = self.call_json("commandCompletions", vec![json!(name), json!(prefix)]).await.ok()?;
         result.as_array().cloned()
+    }
+
+    pub(crate) fn has_selector_patch(&self, kind: &str) -> bool {
+        self.blocking_json("hasSelectorPatch", vec![json!(kind)]) == Some(Value::Bool(true))
+    }
+
+    pub(crate) fn render_patched_component(&self, input: Value, width: usize) -> Result<Vec<String>, String> {
+        let args = values(vec![input, json!(width)]);
+        let output = self
+            .host()
+            .blocking_call_method_within("renderPatchedComponent", args, HOOK_LIMIT)
+            .map_err(|error| error.message)?;
+        let lines: Vec<String> = serde_json::from_value(output.into_json()).map_err(|error| error.to_string())?;
+        if lines.is_empty()
+            || lines.iter().any(|line| line.contains(['\n', '\r']) || pi_tui::visible_width(line) > width)
+        {
+            return Err("Expected rendered rows that fit the terminal width".into());
+        }
+        Ok(lines)
     }
 
     pub fn has_message_renderer(&self, custom_type: &str) -> bool {

@@ -4,13 +4,16 @@
 use std::time::Duration;
 
 use pi_js::{HostValue, JsError};
+use pi_tui::autocomplete::AbortController;
 use serde_json::{Value, json};
 
 use super::component::{ComponentFactory, ComponentKind, CustomRequest};
 use super::ops::{Args, error};
 use super::runner::ExtensionRunner;
 use crate::agent_session::lock;
-use crate::extension_ui::{ChatStyle, DialogOptions, NotifyType, WidgetPlacement, WorkingIndicatorOptions};
+use crate::extension_ui::{
+    AutocompleteRequest, ChatStyle, DialogOptions, NotifyType, WidgetPlacement, WorkingIndicatorOptions,
+};
 
 fn placement(value: &Value) -> Option<WidgetPlacement> {
     match value.as_str() {
@@ -31,6 +34,12 @@ fn notify_type(value: &Value) -> Option<NotifyType> {
 
 fn factory(runner: &ExtensionRunner, target: u64, id: &Value, kind: ComponentKind) -> Option<ComponentFactory> {
     id.as_u64().map(|id| ComponentFactory::new(&runner.this(), id, target, kind))
+}
+
+/// The `{ width }` option of `setSidePanel` as a column count, if it is a usable one.
+fn side_panel_width(options: &Value) -> Option<usize> {
+    let width = options["width"].as_f64().filter(|width| width.is_finite() && *width >= 1.0)?;
+    Some(width.round() as usize)
 }
 
 /// Dialog options from `{ timeout, signal, prefill, secret, blockedKind }`.
@@ -62,6 +71,17 @@ pub(crate) fn sync(runner: &ExtensionRunner, name: &str, args: &Args) -> Result<
         let trigger = pi_tui::autocomplete::default_should_trigger_file_completion(&lines, line, col);
         return Ok(HostValue::Json(json!(trigger)));
     }
+    if name == "builtinRenderer" {
+        return super::builtin_render::render(args);
+    }
+    if name == "messagePatches" {
+        runner.bindings().ui.set_message_patches(args.bool(0), args.bool(1));
+        return Ok(HostValue::Undefined);
+    }
+    if name == "refreshToolRenderers" {
+        runner.bindings().ui.refresh_tool_renderers();
+        return Ok(HostValue::Undefined);
+    }
     if name == "invalidateTool" {
         runner.bindings().ui.invalidate_tool(&args.str(0)?);
         return Ok(HostValue::Undefined);
@@ -74,8 +94,24 @@ pub(crate) fn sync(runner: &ExtensionRunner, name: &str, args: &Args) -> Result<
             ui.editor_event(&args.str(1)?, text(2).as_deref());
             Value::Null
         }
-        "editorShortcut" => json!(runner.target_runner(target).dispatch_shortcut(&args.str(1)?)),
+        "editorShortcut" => {
+            let empty = || ui.get_editor_text().is_empty();
+            json!(runner.target_runner(target).dispatch_shortcut(&args.str(1)?, empty))
+        }
         "editorActions" => json!(ui.editor_actions()),
+        "flash" => {
+            ui.flash(&args.str(1)?, args.json(2).as_u64().map(Duration::from_millis));
+            Value::Null
+        }
+        "getShowHardwareCursor" => json!(ui.show_hardware_cursor()),
+        "setShowHardwareCursor" => {
+            ui.set_show_hardware_cursor(args.bool(1));
+            Value::Null
+        }
+        "invalidate" => {
+            ui.invalidate();
+            Value::Null
+        }
         "requestRender" => {
             ui.request_render(args.bool(1));
             Value::Null
@@ -172,6 +208,17 @@ pub(crate) fn sync(runner: &ExtensionRunner, name: &str, args: &Args) -> Result<
             ui.set_editor_component(factory(runner, target, &args.json(1), ComponentKind::Editor));
             Value::Null
         }
+        "setSidePanel" => {
+            ui.set_side_panel(
+                factory(runner, target, &args.json(1), ComponentKind::SidePanel),
+                side_panel_width(&args.json(2)),
+            );
+            Value::Null
+        }
+        "setBottomBar" => {
+            ui.set_bottom_bar(factory(runner, target, &args.json(1), ComponentKind::BottomBar));
+            Value::Null
+        }
         "addAutocompleteProvider" => {
             if let Some(factory) = factory(runner, target, &args.json(1), ComponentKind::Widget) {
                 ui.add_autocomplete_provider(factory);
@@ -228,6 +275,7 @@ pub(crate) async fn custom(runner: &ExtensionRunner, target: u64, id: u64, optio
         done,
         handle_key: options["handleKey"].as_u64(),
         blocked: blocked_status(&options["blocked"]),
+        cancel: runner.token(options["signal"].as_u64()),
     };
     let result = runner.target_ui(target).custom(request).await;
     lock(&runner.custom_done).remove(&id);
@@ -306,9 +354,27 @@ pub(crate) async fn autocomplete_base(runner: &ExtensionRunner, args: &Args) -> 
     let lines: Vec<String> = serde_json::from_value(args.json(1)).map_err(error)?;
     let line = args.u64(2) as usize;
     let col = utf16_to_byte(lines.get(line).map_or("", String::as_str), args.u64(3) as usize);
-    let request =
-        crate::extension_ui::AutocompleteRequest { lines, cursor_line: line, cursor_col: col, force: args.bool(4) };
-    let Some(suggestions) = runner.target_ui(args.u64(0)).autocomplete_base(request).await else {
+    let signal = args.json(5).as_u64();
+    let (token, controller) = (runner.token(signal), AbortController::new());
+    let request = AutocompleteRequest {
+        lines,
+        cursor_line: line,
+        cursor_col: col,
+        force: args.bool(4),
+        signal: controller.signal(),
+    };
+    let ui = runner.target_ui(args.u64(0));
+    let suggestions = tokio::select! {
+        suggestions = ui.autocomplete_base(request) => suggestions,
+        () = token.cancelled() => {
+            controller.abort();
+            None
+        }
+    };
+    if let Some(id) = signal {
+        lock(&runner.signals).remove(&id);
+    }
+    let Some(suggestions) = suggestions else {
         return Ok(Value::Null);
     };
     let items: Vec<Value> = suggestions

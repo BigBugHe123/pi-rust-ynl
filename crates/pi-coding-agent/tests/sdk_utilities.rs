@@ -29,7 +29,8 @@ export default function (pi) {
         message: { role: 'assistant', content: [{ type: 'text', text: 'reply' }], provider: 'p', model: 'm',
           stopReason: 'stop', usage: { input: 5, output: 3, cacheRead: 0, cacheWrite: 0, totalTokens: 8 }, timestamp: 2 } }),
       JSON.stringify({ type: 'compaction', id: 'c', parentId: 'b', timestamp: '2026-01-01T00:00:03.000Z',
-        summary: 'sum', firstKeptEntryId: 'b', tokensBefore: 10 }),
+        summary: 'sum', firstKeptEntryId: 'b', tokensBefore: 10,
+        systemMessage: { content: '', sections: { preamble: 'hi' }, timestamp: 3 } }),
       JSON.stringify({ type: 'message', id: 'd', parentId: 'c', timestamp: '2026-01-01T00:00:04.000Z',
         message: { role: 'user', content: 'second', timestamp: 4 } }),
     ].join('\n');
@@ -105,6 +106,7 @@ export default function (pi) {
 
 const AI: &str = r#"
 import * as ai from '@earendil-works/pi-ai';
+import { CACHE_WARMING_MAX_IDLE_AGE_MS } from '@earendil-works/pi-ai';
 import * as oauth from '@earendil-works/pi-ai/oauth';
 
 const code = (fn) => { try { fn(); return 'none'; } catch (error) { return `${error.code}: ${error.message}`; } };
@@ -122,6 +124,7 @@ export default function (pi) {
     await store.write('p', { models: [] });
     const retry = await ai.retryAssistantCall(async () => ai.fauxAssistantMessage('ok'), { enabled: true, maxRetries: 1, baseDelayMs: 1 });
     pi.appendEntry('ai', {
+      maxIdleAgeMs: CACHE_WARMING_MAX_IDLE_AGE_MS,
       systemPrompt: ai.getCurrentSystemPrompt(messages),
       tools: ai.getCurrentTools(messages).map((entry) => entry.name),
       collapsed: ai.collapseSystemMessages({ messages }).messages.map((message) => message.role),
@@ -305,7 +308,7 @@ async fn coding_agent_utilities_run_upstream_code_and_host_operations() {
     let (_h, data) = run("utils.ts", UTILITIES.replace("__PNG__", PNG_4X2), "utils", Vec::new()).await;
     assert_eq!(data["count"], 5);
     assert_eq!(data["migrated"], json!([3, "custom", "string"]));
-    assert_eq!(data["context"], json!(["compactionSummary", "assistant", "user"]));
+    assert_eq!(data["context"], json!(["system", "compactionSummary", "assistant", "user"]));
     assert_eq!(data["model"], json!({"provider": "p", "modelId": "m"}));
     assert_eq!(data["latest"], "c");
     assert_eq!(data["usage"], 8);
@@ -358,6 +361,7 @@ async fn coding_agent_utilities_run_upstream_code_and_host_operations() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pi_ai_exports_embedded_utilities_and_type_only_oauth() {
     let (_h, data) = run("ai.ts", AI.into(), "ai", Vec::new()).await;
+    assert_eq!(data["maxIdleAgeMs"], json!(pi_coding_agent::cache_warmer::MAX_IDLE_WARMING_AGE.as_millis()));
     assert_eq!(data["systemPrompt"], "one\n\ntwo");
     assert_eq!(data["tools"], json!(["t"]));
     assert_eq!(data["collapsed"], json!(["system", "user"]));
@@ -426,7 +430,7 @@ async fn providers_all_reads_the_rust_catalog_and_builds_upstream_providers() {
 
 /// A local server answering each request with the next JSON body; it records the path, the
 /// `authorization` header, and the body (JSON, else text) of every request.
-async fn json_server(bodies: Vec<Value>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
+pub(crate) async fn json_server(bodies: Vec<Value>) -> (String, std::sync::Arc<std::sync::Mutex<Vec<Value>>>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());

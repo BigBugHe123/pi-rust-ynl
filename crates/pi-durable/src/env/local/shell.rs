@@ -3,7 +3,6 @@
 use std::collections::HashSet;
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
-use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -14,7 +13,8 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use super::LocalExecutionEnv;
-use super::process::{exit_code, kill_process_tree, shell_config};
+use super::process::{CommandTransport, SHELL_COMMAND_ENV_VAR, exit_code, kill_process_tree, shell_config};
+use super::session::SessionCommand;
 use super::spill::Spill;
 use crate::env::decode::StreamDecoder;
 use crate::env::{
@@ -168,35 +168,41 @@ async fn take_chunk(
     if !output.decode(stream, bytes) {
         guard.kill();
     }
-    if let Some(spill) = spill.as_mut() {
-        if !spill.feed(bytes, env, output.context).await {
-            guard.kill();
-        }
+    if let Some(spill) = spill.as_mut()
+        && !spill.feed(bytes, env, output.context).await
+    {
+        guard.kill();
     }
 }
 
+/// The program to run, and a script that does not go in its arguments.
+struct Launch {
+    process: SessionCommand,
+    script: Option<(CommandTransport, String)>,
+}
+
 impl LocalExecutionEnv {
-    fn command(&self, command: &ShellCommand) -> Result<(tokio::process::Command, Option<String>), ExecutionError> {
+    fn command(&self, command: &ShellCommand) -> Result<Launch, ExecutionError> {
         // A string runs through the shell; an argv array runs its program directly, without shell parsing.
         match command {
             ShellCommand::Script(script) => {
                 let config = shell_config(self.shell_path.as_deref())?;
-                let mut process = tokio::process::Command::new(&config.shell);
+                let mut process = SessionCommand::new(&config.shell);
                 process.args(&config.args);
-                if config.command_from_stdin {
-                    return Ok((process, Some(script.clone())));
+                if config.transport != CommandTransport::Argv {
+                    return Ok(Launch { process, script: Some((config.transport, script.clone())) });
                 }
                 process.arg(script);
-                Ok((process, None))
+                Ok(Launch { process, script: None })
             }
             ShellCommand::Argv(argv) => {
                 let Some((program, args)) = argv.split_first() else {
                     let message = "Empty argv: no program to run";
                     return Err(ExecutionError::new(ExecutionErrorCode::SpawnError, message));
                 };
-                let mut process = tokio::process::Command::new(program);
+                let mut process = SessionCommand::new(program);
                 process.args(args);
-                Ok((process, None))
+                Ok(Launch { process, script: None })
             }
         }
     }
@@ -218,7 +224,7 @@ impl Shell for LocalExecutionEnv {
             Some(cwd) if !cwd.is_empty() => self.resolve(cwd),
             _ => self.current_cwd(),
         };
-        let (mut process, stdin_command) = self.command(&command)?;
+        let Launch { mut process, script } = self.command(&command)?;
         if let Err(error) = std::fs::metadata(&cwd) {
             let message = format!("Working directory does not exist: {cwd}\nCannot execute bash commands.");
             return Err(ExecutionError::new(ExecutionErrorCode::SpawnError, message).with_cause(Arc::new(error)));
@@ -230,15 +236,14 @@ impl Shell for LocalExecutionEnv {
             process.env_clear();
         }
         process.envs(options.env.iter().flatten());
-        process
-            .current_dir(Path::new(&cwd))
-            .stdin(if stdin_command.is_some() { Stdio::piped() } else { Stdio::null() })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(unix)]
-        super::process::run_in_new_session(&mut process);
-        #[cfg(windows)]
-        process.creation_flags(super::process::CREATE_NO_WINDOW);
+        let stdin_command = match script {
+            Some((CommandTransport::Env, script)) => {
+                process.env(SHELL_COMMAND_ENV_VAR, script);
+                None
+            }
+            script => script.map(|(_, script)| script),
+        };
+        process.current_dir(Path::new(&cwd)).piped_stdin(stdin_command.is_some()).no_window();
         let mut child = process.spawn().map_err(|error| {
             ExecutionError::new(ExecutionErrorCode::SpawnError, error.to_string()).with_cause(Arc::new(error))
         })?;
@@ -297,7 +302,8 @@ impl Shell for LocalExecutionEnv {
                 chunk = receiver.recv(), if !streams_done => match chunk {
                     Some((stream, bytes)) => {
                         take_chunk(&mut output, &mut spill, &guard, self, stream, &bytes).await;
-                        if status.is_some() {
+                        // After a kill, a descendant it missed may never stop printing.
+                        if status.is_some() && !aborted && !timed_out {
                             idle = Instant::now() + EXIT_STDIO_GRACE;
                         }
                     }

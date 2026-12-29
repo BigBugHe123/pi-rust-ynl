@@ -6,7 +6,7 @@ mod share;
 use serde_json::{Value, json};
 
 use super::ansi::{ansi_lines_to_html, ansi_to_html, escape_html};
-use super::html::{js_replace_first, strip_sgr};
+use super::html::strip_sgr;
 use super::json::{js_number, js_to_fixed, stringify};
 use super::theme::{ExportTheme, derive_export_colors};
 use super::tool_renderer::{AnsiToolRenderer, AnsiToolRendererAdapter, ToolHtmlRenderer, pre_render_custom_tools};
@@ -51,10 +51,21 @@ fn stringify_orders_keys_and_escapes_like_javascript() {
 }
 
 #[test]
-fn replace_expands_dollar_patterns_like_javascript() {
-    assert_eq!(js_replace_first("a{{X}}b{{X}}", "{{X}}", "1"), "a1b{{X}}");
-    assert_eq!(js_replace_first("a{{X}}b", "{{X}}", "$$-$&-$`-$'-$1-$<n>-$"), "a$-{{X}}-a-b-$1-$<n>-$b");
-    assert_eq!(js_replace_first("abc", "zz", "$&"), "abc");
+fn ansi_converts_hyperlinks_and_drops_other_escapes() {
+    let link = "see \x1b]8;;https://x.io/?a=1&b=2\x1b\\\x1b[4mREADME\x1b[24m\x1b]8;;\x1b\\.";
+    let underlined = "<span style=\"text-decoration:underline\">README</span>";
+    assert_eq!(ansi_to_html(link), format!("see <a href=\"https://x.io/?a=1&amp;b=2\">{underlined}</a>."));
+    assert_eq!(
+        ansi_to_html("\x1b[1ma\x1b]8;id=1;mailto:a@b.c\x07b\x1b]8;;\x07c\x1b[0m"),
+        "<span style=\"font-weight:bold\">a</span><a href=\"mailto:a@b.c\"><span style=\"font-weight:bold\">b</span></a>\
+         <span style=\"font-weight:bold\">c</span>"
+    );
+    assert_eq!(ansi_to_html("\x1b]8;;http://x.io\x07open"), "<a href=\"http://x.io\">open</a>");
+    for unsafe_url in ["javascript:alert(1)", "java\tscript:alert(1)", "file:///etc/passwd", ""] {
+        assert_eq!(ansi_to_html(&format!("\x1b]8;;{unsafe_url}\x07text\x1b]8;;\x07")), "text", "{unsafe_url:?}");
+    }
+    assert_eq!(ansi_to_html("\x1b]8;;ht\ttps://x.io\x07t"), "<a href=\"https://x.io\">t</a>");
+    assert_eq!(ansi_to_html("a\x1b[2Kb\x1b[?25lc\x1b]0;title\x07d\x1b_pi:c\x1b\\e\x1b7f\x1b]open"), "abcde7f]open");
 }
 
 #[test]
@@ -124,7 +135,7 @@ impl AnsiToolRenderer for Lines {
         if expanded {
             lines.push("more".into());
         }
-        lines.push(String::new());
+        lines.push("\x1b[0m\x1b]8;;\x07".into());
         Some(lines)
     }
 }

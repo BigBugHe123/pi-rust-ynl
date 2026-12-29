@@ -220,6 +220,87 @@ pub struct DeferredHandle {
 }
 
 impl AssistantMessage {
+    /// Whether every field but the content is equal, compared without copying either message.
+    pub fn same_but_content(&self, other: &Self) -> bool {
+        let Self {
+            content: _,
+            api,
+            provider,
+            model,
+            response_model,
+            response_id,
+            provider_thinking_level,
+            thinking_level,
+            diagnostics,
+            usage,
+            stop_reason,
+            deferred,
+            error_message,
+            raw_stop_reason,
+            end_turn,
+            timestamp,
+            duration_ms,
+        } = self;
+        *api == other.api
+            && *provider == other.provider
+            && *model == other.model
+            && *response_model == other.response_model
+            && *response_id == other.response_id
+            && *provider_thinking_level == other.provider_thinking_level
+            && *thinking_level == other.thinking_level
+            && *diagnostics == other.diagnostics
+            && *usage == other.usage
+            && *stop_reason == other.stop_reason
+            && *deferred == other.deferred
+            && *error_message == other.error_message
+            && *raw_stop_reason == other.raw_stop_reason
+            && *end_turn == other.end_turn
+            && *timestamp == other.timestamp
+            && *duration_ms == other.duration_ms
+    }
+
+    /// A copy of every field but the content, which stays empty.
+    pub fn without_content(&self) -> Self {
+        let Self {
+            content: _,
+            api,
+            provider,
+            model,
+            response_model,
+            response_id,
+            provider_thinking_level,
+            thinking_level,
+            diagnostics,
+            usage,
+            stop_reason,
+            deferred,
+            error_message,
+            raw_stop_reason,
+            end_turn,
+            timestamp,
+            duration_ms,
+        } = self;
+        Self {
+            content: Vec::new(),
+            api: api.clone(),
+            provider: provider.clone(),
+            model: model.clone(),
+            response_model: response_model.clone(),
+            response_id: response_id.clone(),
+            provider_thinking_level: provider_thinking_level.clone(),
+            thinking_level: *thinking_level,
+            diagnostics: diagnostics.clone(),
+            usage: *usage,
+            stop_reason: *stop_reason,
+            deferred: deferred.clone(),
+            error_message: error_message.clone(),
+            raw_stop_reason: raw_stop_reason.clone(),
+            end_turn: *end_turn,
+            timestamp: *timestamp,
+            duration_ms: *duration_ms,
+        }
+    }
+
     /// An empty pending response for `model`.
     pub fn empty(model: &Model) -> Self {
         Self {
@@ -355,20 +436,21 @@ pub enum Message {
 #[allow(clippy::large_enum_variant)]
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "role", rename_all = "camelCase")]
-enum KnownMessage {
-    System(SystemMessage),
-    User(UserMessage),
-    Assistant(AssistantMessage),
-    ToolResult(ToolResultMessage),
+// One wire format: borrow payloads for serialization, own them when decoding.
+enum KnownMessage<S = SystemMessage, U = UserMessage, A = AssistantMessage, T = ToolResultMessage> {
+    System(S),
+    User(U),
+    Assistant(A),
+    ToolResult(T),
 }
 
 impl Serialize for Message {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let known = match self {
-            Self::System(message) => KnownMessage::System(message.clone()),
-            Self::User(message) => KnownMessage::User(message.clone()),
-            Self::Assistant(message) => KnownMessage::Assistant(message.clone()),
-            Self::ToolResult(message) => KnownMessage::ToolResult(message.clone()),
+            Self::System(message) => KnownMessage::System(message),
+            Self::User(message) => KnownMessage::User(message),
+            Self::Assistant(message) => KnownMessage::Assistant(message),
+            Self::ToolResult(message) => KnownMessage::ToolResult(message),
             Self::Custom(custom) => {
                 let mut object = Map::with_capacity(custom.fields.len() + 1);
                 object.insert("role".into(), Value::String(custom.role.clone()));
@@ -392,7 +474,7 @@ impl<'de> Deserialize<'de> for Message {
             object.remove("role");
             return Ok(Self::Custom(CustomMessage { role, fields: object }));
         }
-        Ok(match serde_json::from_value(Value::Object(object)).map_err(D::Error::custom)? {
+        Ok(match serde_json::from_value::<KnownMessage>(Value::Object(object)).map_err(D::Error::custom)? {
             KnownMessage::System(message) => Self::System(message),
             KnownMessage::User(message) => Self::User(message),
             KnownMessage::Assistant(message) => Self::Assistant(message),
@@ -461,11 +543,36 @@ pub enum ThinkingLevel {
     High,
     Xhigh,
     Max,
+    /// Codex Ultra (pi-rust extension): a high effort plus standing multi-agent delegation.
+    Ultra,
+    /// Claude Code ultracode (pi-rust extension): `xhigh` plus standing workflow orchestration.
+    Ultracode,
+    /// GPT-6.3 Astra persistent reasoning (pi-rust extension): a 24-hour deadline instead of an effort.
+    Persistent,
 }
 
 impl ThinkingLevel {
-    pub const ALL: [ThinkingLevel; 7] =
+    pub const ALL: [ThinkingLevel; 10] = [
+        Self::Off,
+        Self::Minimal,
+        Self::Low,
+        Self::Medium,
+        Self::High,
+        Self::Xhigh,
+        Self::Max,
+        Self::Ultra,
+        Self::Ultracode,
+        Self::Persistent,
+    ];
+
+    /// The effort ladder, without the modes.
+    pub const EFFORTS: [ThinkingLevel; 7] =
         [Self::Off, Self::Minimal, Self::Low, Self::Medium, Self::High, Self::Xhigh, Self::Max];
+
+    /// Whether the level is a mode that changes how the agent works, not only how much it reasons.
+    pub fn is_mode(self) -> bool {
+        matches!(self, Self::Ultra | Self::Ultracode | Self::Persistent)
+    }
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -476,6 +583,9 @@ impl ThinkingLevel {
             Self::High => "high",
             Self::Xhigh => "xhigh",
             Self::Max => "max",
+            Self::Ultra => "ultra",
+            Self::Ultracode => "ultracode",
+            Self::Persistent => "persistent",
         }
     }
 }

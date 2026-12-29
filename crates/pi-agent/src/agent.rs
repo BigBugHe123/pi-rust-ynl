@@ -17,7 +17,8 @@ use crate::abort_grace::{AbortClock, finish_or_detach, grace_elapsed};
 
 use crate::agent_loop::{
     AfterToolCallFn, AgentContext, AgentLoopConfig, ApiKeyFn, BeforeToolCallFn, CallableToolsFn, ConvertToLlmFn,
-    EventSink, MessageSource, StreamFn, TransformContextFn, run_agent_loop, run_agent_loop_continue,
+    EventSink, LoopOutput, MessageSource, MissingToolErrorFn, StreamFn, TransformContextFn, continue_loop,
+    run_prompt_loop,
 };
 use crate::hooks::{AgentEventHookFn, FinishTurnFn, PrepareNextTurnFn, PrepareRequestFn};
 use crate::types::{AgentEvent, SharedTool, ToolExecutionMode};
@@ -64,7 +65,8 @@ pub struct AgentState {
     pub tools: Vec<SharedTool>,
     pub messages: Vec<Message>,
     pub is_streaming: bool,
-    pub streaming_message: Option<Message>,
+    /// The message being delivered; while an assistant message streams, its latest partial, shared.
+    pub streaming_message: Option<Arc<Message>>,
     pub pending_tool_calls: HashSet<String>,
     pub error_message: Option<String>,
 }
@@ -99,6 +101,8 @@ pub struct AgentHooks {
     pub get_api_key: Option<ApiKeyFn>,
     pub before_tool_call: Option<BeforeToolCallFn>,
     pub after_tool_call: Option<AfterToolCallFn>,
+    /// [`AgentLoopConfig::missing_tool_error`].
+    pub missing_tool_error: Option<MissingToolErrorFn>,
     pub transform_context: Option<TransformContextFn>,
     pub convert_to_llm: Option<ConvertToLlmFn>,
     pub finish_turn: Option<FinishTurnFn>,
@@ -393,7 +397,10 @@ impl Agent {
         let cancel = self.begin_run()?;
         let (mut context, config) = self.snapshot(skip_initial_steering_poll);
         let sink = self.sink(cancel.clone());
-        run_agent_loop(messages, &mut context, &config, sink, cancel).await;
+        run_as_task(async move {
+            run_prompt_loop(messages, &mut context, &config, sink, cancel, LoopOutput::EventsOnly).await;
+        })
+        .await;
         self.finish_run();
         Ok(())
     }
@@ -422,9 +429,12 @@ impl Agent {
         let cancel = self.begin_run()?;
         let (mut context, config) = self.snapshot(false);
         let sink = self.sink(cancel.clone());
-        let result = run_agent_loop_continue(&mut context, &config, sink, cancel).await;
+        let result = run_as_task(async move {
+            continue_loop(&mut context, &config, sink, cancel, LoopOutput::EventsOnly).await.map(|_| ())
+        })
+        .await;
         self.finish_run();
-        result.map(|_| ())
+        result.unwrap_or(Ok(()))
     }
 
     fn begin_run(&self) -> anyhow::Result<CancellationToken> {
@@ -487,6 +497,7 @@ impl Agent {
             get_follow_up_messages: Some(get_follow_up_messages),
             before_tool_call: hooks.before_tool_call,
             after_tool_call: hooks.after_tool_call,
+            missing_tool_error: hooks.missing_tool_error,
             transform_context: hooks.transform_context,
             convert_to_llm: hooks.convert_to_llm,
             finish_turn: hooks.finish_turn,
@@ -546,13 +557,32 @@ impl Agent {
     }
 }
 
+/// Run a loop as its own task, on a runtime of its own (see [`crate::loop_runtime`]), and wait
+/// for it. Dropping the wait aborts the task, as dropping the loop did, and a panic in the loop
+/// resumes in the caller. `None` when the runtime shuts down first.
+async fn run_as_task<T: Send + 'static>(run: impl Future<Output = T> + Send + 'static) -> Option<T> {
+    struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+    impl<T> Drop for AbortOnDrop<T> {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let mut task = AbortOnDrop(crate::loop_runtime::spawn(run));
+    match (&mut task.0).await {
+        Ok(output) => Some(output),
+        Err(error) => match error.try_into_panic() {
+            Ok(panic) => std::panic::resume_unwind(panic),
+            Err(_) => None,
+        },
+    }
+}
+
 /// Reduce a loop event into the observable state before hooks and listeners see it.
 fn reduce(inner: &Inner, event: &AgentEvent) {
     let mut state = lock(&inner.state);
     match event {
-        AgentEvent::MessageStart { message } | AgentEvent::MessageUpdate { message, .. } => {
-            state.streaming_message = Some(message.clone());
-        }
+        AgentEvent::MessageStart { message } => state.streaming_message = Some(Arc::new(message.clone())),
+        AgentEvent::MessageUpdate { message, .. } => state.streaming_message = Some(Arc::clone(message)),
         AgentEvent::MessageEnd { message } => {
             state.streaming_message = None;
             state.messages.push(message.clone());

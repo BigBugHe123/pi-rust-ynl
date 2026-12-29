@@ -9,17 +9,23 @@ use pi_tui::{AutocompleteItem, CombinedAutocompleteProvider, SlashCommand};
 
 use super::mode::InteractiveMode;
 use crate::interactive_components::model_selector::model_search_text;
+use crate::interactive_components::settings_selector::has_experimental_settings;
 use crate::resources::source_info::{SourceInfo, SourceScope};
 
 /// Built-in commands: name, description, and argument hint. `{app}` stands for the CLI name.
 pub const BUILTIN_SLASH_COMMANDS: &[(&str, &str, Option<&str>)] = &[
     ("settings", "Open settings menu", None),
+    ("experimental", "Manage alpha, beta, and experimental features", None),
     ("extensions", "Browse installed extensions and the marketplace", None),
-    ("acp", "Manage ACP agents: add custom, edit, install, log in, enable, set default, mode", None),
+    (
+        "acp",
+        "Manage ACP agents and session permissions",
+        Some("[mode | sessions | delete | status | context | compact | login-mcp | auto-approve on|off|status]"),
+    ),
     ("model", "Select model (opens selector UI)", Some("<provider/model>")),
     ("tree", "Navigate session tree (switch branches)", None),
     ("thinking", "Set thinking level", Some("<level>")),
-    ("fast", "Toggle fast mode for models that support it", Some("[on|off]")),
+    ("fast", "Toggle fast mode or check it with /fast status", Some("[on|off|status]")),
     ("scoped-models", "Enable/disable models for Ctrl+P cycling", None),
     ("export", "Export session (HTML default, or specify path: .html/.jsonl/.md)", None),
     ("import", "Import a JSONL session, preserving its ID and working directory", None),
@@ -111,7 +117,7 @@ fn model_completions(weak: &Weak<InteractiveMode>, prefix: &str) -> Option<Vec<A
 }
 
 fn fast_completions(prefix: &str) -> Option<Vec<AutocompleteItem>> {
-    let filtered = fuzzy_filter(vec!["on", "off"], prefix, |value: &&str| value);
+    let filtered = fuzzy_filter(vec!["on", "off", "status"], prefix, |value: &&str| value);
     (!filtered.is_empty()).then(|| filtered.into_iter().map(|value| AutocompleteItem::new(value, value)).collect())
 }
 
@@ -137,6 +143,7 @@ impl InteractiveMode {
             "mcp" => self.session().builtin_extension_enabled("mcp"),
             "llama" => self.session().builtin_extension_enabled(crate::llama::LLAMA_PROVIDER_ID),
             "clear" => !self.has_extension_command("clear"),
+            "experimental" => has_experimental_settings(),
             _ => true,
         };
         for (name, description, hint) in BUILTIN_SLASH_COMMANDS.iter().filter(|(name, _, _)| enabled(name)) {
@@ -198,7 +205,14 @@ mod tests {
     use crate::resources::source_info::SourceOrigin;
 
     fn source(origin: &str, scope: SourceScope) -> SourceInfo {
-        SourceInfo { path: String::new(), source: origin.into(), scope, origin: SourceOrigin::TopLevel, base_dir: None }
+        SourceInfo {
+            path: String::new(),
+            source: origin.into(),
+            scope,
+            origin: SourceOrigin::TopLevel,
+            base_dir: None,
+            changelog_path: None,
+        }
     }
 
     #[test]

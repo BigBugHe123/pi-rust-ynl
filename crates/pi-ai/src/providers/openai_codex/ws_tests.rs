@@ -1,6 +1,7 @@
 //! Codex WebSocket transport against a local server that speaks WebSocket and SSE on one port.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,9 +12,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 
-use super::tests::{codex_model, context, events, mock_token, sse_body};
+use super::tests::{codex_model, context, events, mid_convo_effort_model, mock_token, sse_body, summarize_input};
 use super::*;
 use crate::providers::mock_server::{cancel_after_first_text, collect, kinds};
+use crate::types::ThinkingLevel;
 
 #[derive(Clone)]
 enum Action {
@@ -236,6 +238,64 @@ async fn websocket_cached_mode_sends_only_input_deltas_on_a_reused_socket() {
     assert_eq!(stats.last_previous_response_id.as_deref(), Some("resp_1"));
 }
 
+/// Regression test for upstream #12269.
+#[tokio::test]
+async fn keeps_sending_input_deltas_in_websocket_cached_mode_when_the_thinking_level_changes() {
+    let count = Arc::new(AtomicUsize::new(0));
+    let counter = count.clone();
+    let script: Script = Arc::new(move |_, _| {
+        let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+        Action::Reply(completed(&format!("resp_{n}")))
+    });
+    let server = Server::start(script, false).await;
+    let token = mock_token("acc_effort");
+    let model = mid_convo_effort_model(&server.base_url, "gpt-6.2-sol");
+    let session = "session-effort-deltas";
+    let mut messages = Vec::new();
+    for (turn, level) in [ThinkingLevel::Low, ThinkingLevel::High, ThinkingLevel::High].into_iter().enumerate() {
+        messages.push(Message::user(format!("Turn {}", turn + 1)));
+        let context = Context { system_prompt: None, messages: messages.clone(), tools: Vec::new() };
+        let options =
+            StreamOptions { reasoning: Some(level), ..options(&token, Transport::WebsocketCached, Some(session)) };
+        let reply = OpenAICodexResponses.stream(&model, &context, options).result(&model).await;
+        assert_eq!(reply.stop_reason, StopReason::Stop, "{:?}", reply.error_message);
+        messages.push(Message::Assistant(reply));
+    }
+
+    let bodies: Vec<Value> = server.seen(|seen| seen.bodies.iter().map(|(_, body)| body.clone()).collect());
+    let reasoning: Vec<Value> = bodies.iter().map(|body| body["reasoning"].clone()).collect();
+    assert_eq!(reasoning, vec![json!({"effort": "low", "summary": "auto"}); 3]);
+    let previous: Vec<Option<&str>> = bodies.iter().map(|body| body["previous_response_id"].as_str()).collect();
+    assert_eq!(previous, [None, Some("resp_1"), Some("resp_2")]);
+    let inputs: Vec<Vec<String>> = bodies.iter().map(summarize_input).collect();
+    assert_eq!(inputs, [vec!["user"], vec!["user", "configuration_update:high"], vec!["user"]]);
+    let stats = websocket_debug_stats(session).unwrap();
+    assert_eq!((stats.full_context_requests, stats.delta_requests), (1, 2));
+}
+
+#[test]
+fn continuation_ignores_a_changed_max_output_tokens_limit() {
+    let continuation = Continuation {
+        last_request_body: json!({
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": "first"}]}],
+            "max_output_tokens": 1000,
+        }),
+        last_response_id: "resp_1".into(),
+        last_response_items: Vec::new(),
+    };
+    let body = json!({
+        "input": [
+            {"role": "user", "content": [{"type": "input_text", "text": "first"}]},
+            {"role": "user", "content": [{"type": "input_text", "text": "second"}]},
+        ],
+        "max_output_tokens": 10,
+    });
+    let next = continuation_body(&continuation, &body).expect("continuation kept when only the output limit changes");
+    assert_eq!(next["previous_response_id"], "resp_1");
+    assert_eq!(next["max_output_tokens"], 10);
+    assert_eq!(next["input"], json!([{"role": "user", "content": [{"type": "input_text", "text": "second"}]}]));
+}
+
 #[tokio::test]
 async fn reconnects_once_when_the_connection_limit_is_reached() {
     let server = Server::start(
@@ -390,6 +450,32 @@ async fn cached_sockets_respect_the_age_limit_and_the_account() {
     let stats = websocket_debug_stats("aged-session").unwrap();
     assert_eq!((stats.connections_created, stats.connections_reused), (3, 1));
     close_websocket_sessions(Some("aged-session"));
+}
+
+#[tokio::test]
+async fn session_cleanup_closes_the_cached_socket_of_that_session_only() {
+    let server = Server::start(Arc::new(|_, _| Action::Reply(completed("resp_1"))), false).await;
+    let model = codex_model(&server.base_url);
+    let run = |session: &'static str| {
+        let options = options(&mock_token("acc"), Transport::WebsocketCached, Some(session));
+        OpenAICodexResponses.stream(&model, &context(), options).result(&model)
+    };
+    run("cleaned-session").await;
+    run("kept-session").await;
+    crate::session_resources::cleanup_session_resources(Some("cleaned-session"));
+    for _ in 0..100 {
+        if server.seen(|seen| seen.closes) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(server.seen(|seen| (seen.connections, seen.closes)), (2, 1));
+    run("kept-session").await;
+    assert_eq!(server.seen(|seen| seen.connections), 2);
+    run("cleaned-session").await;
+    assert_eq!(server.seen(|seen| seen.connections), 3);
+    close_websocket_sessions(Some("cleaned-session"));
+    close_websocket_sessions(Some("kept-session"));
 }
 
 #[tokio::test]

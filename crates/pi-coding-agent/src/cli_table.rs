@@ -76,7 +76,8 @@ const fn command(
 
 use ValueKind::{Choice, Dir, File, Model, Provider, Text};
 
-pub const THINKING_LEVELS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+pub const THINKING_LEVELS: &[&str] =
+    &["off", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "ultracode", "persistent"];
 pub const COMPLETION_SHELLS: &[&str] = &["bash", "zsh", "fish", "powershell"];
 const TRUST: &[&str] = &["-a", "--approve", "-na", "--no-approve"];
 const PACKAGE: &[&str] = &["-l", "--local", "-a", "--approve", "-na", "--no-approve"];
@@ -125,7 +126,22 @@ pub const CLI_OPTIONS: &[CliOption] = &[
         File,
         &["Fork a session by file path or full/partial ID into the current directory"],
     ),
-    valued("--session-dir", None, "<dir>", Dir, &["Directory for session storage and lookup"]),
+    valued(
+        "--session-dir",
+        None,
+        "<dir>",
+        Dir,
+        &[
+            "Directory for session storage and lookup (overrides PI_CODING_AGENT_SESSION_DIR and the sessionDir setting)",
+        ],
+    ),
+    valued(
+        "--agent-dir",
+        None,
+        "<dir>",
+        Dir,
+        &["Config directory for settings, auth, and resources (overrides PI_CODING_AGENT_DIR)"],
+    ),
     flag("--no-session", None, &["Don't save session (ephemeral)"]),
     valued("--name", Some("-n"), "<name>", Text, &["Set session display name"]),
     valued(
@@ -170,7 +186,10 @@ pub const CLI_OPTIONS: &[CliOption] = &[
         None,
         "<level>",
         Choice(THINKING_LEVELS),
-        &["Set thinking level: off, minimal, low, medium, high, xhigh, max"],
+        &[
+            "Set thinking level: off, minimal, low, medium, high, xhigh, max",
+            "Modes (pi-rust extension): ultra, ultracode, persistent",
+        ],
     ),
     flag("--fast", None, &["Turn on fast mode for this run, for models that support it (pi-rust extension)"]),
     valued(
@@ -244,7 +263,7 @@ pub const CLI_OPTIONS: &[CliOption] = &[
     valued("--output-retries", None, "<n>", Text, &["Corrective prompts for --output-schema (default: 1)"]),
     flag("--", None, &["End option parsing; treat remaining arguments as messages/files"]),
     flag("--help", Some("-h"), &["Show this help"]),
-    flag("--version", Some("-v"), &["Show version number"]),
+    flag("--version", Some("-v"), &["Show upstream Pi version (PI_REPORT_UPSTREAM_VERSION=0 for pi-rust)"]),
 ];
 
 /// The subcommands of `pi --help`, in order.

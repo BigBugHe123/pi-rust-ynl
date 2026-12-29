@@ -8,6 +8,7 @@ import { constants as osConstants } from "node:os";
 import { StringDecoder } from "node:string_decoder";
 import { call, callAsync, signalId } from "./bridge.js";
 import { waitForChildProcess } from "./child_wait.js";
+import { sessionModel } from "./context.js";
 import { nativeProviderId, nativeRuntime } from "./native_provider.js";
 
 export function createEventBus() {
@@ -116,8 +117,11 @@ export function execCommand(command, args, cwd, options) {
 	});
 }
 
-/** Shared state of all extensions of one session. */
-export function createRuntime(onChange) {
+/**
+ * Shared state of all extensions of one session. `onChange(immediate)` records a registration change;
+ * `flushChanges()` sends changes still pending to Rust and nothing when there are none.
+ */
+export function createRuntime(onChange, flushChanges) {
 	const notBound = () => {
 		throw new Error("Extension runtime not initialized. Action methods cannot be called during extension loading.");
 	};
@@ -128,6 +132,7 @@ export function createRuntime(onChange) {
 		modelsBound: false,
 		staleMessage: undefined,
 		flagValues: new Map(),
+		pendingNamespaces: new Map(),
 		pendingProviders: [],
 		pendingNativeProviders: [],
 		pendingVirtualModels: [],
@@ -137,6 +142,7 @@ export function createRuntime(onChange) {
 		modelCall: call,
 		action: notBound,
 		markChanged: onChange,
+		flushChanges,
 		assertActive() {
 			if (runtime.staleMessage) throw new Error(runtime.staleMessage);
 		},
@@ -259,12 +265,30 @@ export function createRuntime(onChange) {
 			runtime.bound = true;
 			runtime.action = (op, ...args) => {
 				runtime.assertActive();
-				runtime.markChanged(true);
+				// Rust sees registrations made earlier in this tick; a read alone publishes nothing.
+				runtime.flushChanges();
 				return call(op, runtime.target, ...args);
 			};
 		},
 	};
 	return Object.assign(runtime, nativeRuntime(runtime));
+}
+
+/**
+ * A pending namespace of the session, such as an MCP server that is still connecting. Reading `ready` waits for it,
+ * which connects a `lazy` server, so only a reader that waits starts it.
+ */
+function sessionPendingNamespace(runtime, namespace) {
+	let ready;
+	return {
+		namespace,
+		get ready() {
+			ready ??= callAsync("action.waitPendingNamespace", runtime.target, namespace.name).then((reason) => {
+				if (reason !== null) throw new Error(reason);
+			});
+			return ready;
+		},
+	};
 }
 
 /** Provider config without its functions; Rust calls those back by provider name. */
@@ -362,6 +386,9 @@ export function createExtensionAPI(extension, runtime, cwd, eventBus) {
 		},
 		registerShortcut(shortcut, options) {
 			assertActive();
+			if (options?.when !== undefined && options.when !== "emptyEditor") {
+				throw new Error(`Shortcut "${shortcut}" has an unknown "when": ${options.when}`);
+			}
 			extension.shortcuts.set(shortcut, { shortcut, extensionPath: extension.path, ...options });
 			changed();
 		},
@@ -423,6 +450,11 @@ export function createExtensionAPI(extension, runtime, cwd, eventBus) {
 			assertActive();
 			runtime.action("action.appendEntry", customType, data === undefined ? null : data);
 		},
+		/** Usage the session's messages do not carry, such as a subagent's; session totals count it. */
+		appendUsage(record) {
+			assertActive();
+			runtime.action("action.appendUsage", record ?? null);
+		},
 		setSessionName(name) {
 			assertActive();
 			runtime.action("action.setSessionName", name);
@@ -453,6 +485,29 @@ export function createExtensionAPI(extension, runtime, cwd, eventBus) {
 				return { ...info, reachesTools };
 			});
 		},
+		registerPendingNamespace(namespace, ready) {
+			assertActive();
+			const entry = { namespace, ready: ready.then(() => undefined) };
+			runtime.pendingNamespaces.set(namespace.name, entry);
+			const id = call("namespaces.declare", namespace);
+			// A later declaration of the name replaced this entry, so its end leaves the later one.
+			const end = (reason) => {
+				if (runtime.pendingNamespaces.get(namespace.name) === entry) runtime.pendingNamespaces.delete(namespace.name);
+				call("namespaces.settle", id, reason);
+			};
+			entry.ready.then(
+				() => end(null),
+				(error) => end(error instanceof Error ? error.message : String(error)),
+			);
+		},
+		getPendingNamespaces() {
+			assertActive();
+			const own = [...runtime.pendingNamespaces.values()];
+			if (!runtime.bound) return own;
+			// pi-rust: the built-in MCP's connecting servers.
+			const session = runtime.action("action.pendingNamespaces").filter(({ name }) => !runtime.pendingNamespaces.has(name));
+			return [...own, ...session.map((namespace) => sessionPendingNamespace(runtime, namespace))];
+		},
 		getSettings() {
 			assertActive();
 			return runtime.action("action.getSettings");
@@ -468,8 +523,11 @@ export function createExtensionAPI(extension, runtime, cwd, eventBus) {
 		setModel(model) {
 			assertActive();
 			if (!runtime.bound) return Promise.reject(new Error("Extension runtime not initialized"));
-			runtime.markChanged(true);
-			return callAsync("action.setModel", runtime.target, model);
+			runtime.flushChanges();
+			return callAsync("action.setModel", runtime.target, model).then((selected) => {
+				if (selected) sessionModel(runtime.target, model);
+				return selected;
+			});
 		},
 		getThinkingLevel() {
 			assertActive();
@@ -519,12 +577,16 @@ export function createExtensionAPI(extension, runtime, cwd, eventBus) {
 			assertActive();
 			return call("mcp.list");
 		},
-		// pi-rust only. Errors carry the JSON-RPC `code` of the native protocol method `mcp.callTool`.
+		// pi-rust only. Errors carry the native protocol code and optional MCP error data.
 		async callMcpTool(server, tool, args, options) {
 			assertActive();
 			const settings = { timeout: options?.timeout ?? null, signal: signalId(options?.signal) ?? null };
 			const reply = await callAsync("mcp.callTool", server, tool, args ?? null, settings);
-			if (reply.error !== undefined) throw Object.assign(new Error(reply.error), { code: reply.code });
+			if (reply.error !== undefined) {
+				const error = Object.assign(new Error(reply.error), { code: reply.code });
+				if (reply.data !== undefined) error.data = reply.data;
+				throw error;
+			}
 			return reply.result;
 		},
 		registerVirtualModel(model) {

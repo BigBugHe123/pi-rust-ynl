@@ -9,6 +9,7 @@ pub mod config_value;
 pub mod content;
 pub mod elicitation;
 pub mod error;
+pub mod http_headers;
 pub mod jsonrpc;
 pub mod log;
 pub mod manager;
@@ -19,6 +20,7 @@ pub mod registered;
 pub mod resources;
 pub mod runtime;
 pub mod section;
+pub mod stateless;
 pub mod tool_cache;
 pub mod tools;
 pub mod transport;
@@ -26,7 +28,7 @@ pub mod types;
 
 pub use auth::{AuthProvider, StaticToken, UnauthorizedContext};
 pub use cli::{McpCommandOptions, run_mcp_command};
-pub use client::{ClientState, McpClient, McpClientOptions, RequestOptions};
+pub use client::{ClientState, ExtensionResultHandler, McpClient, McpClientOptions, RequestOptions};
 pub use config::{
     LoadedMcpConfig, McpConfigScope, McpExposure, McpLifecycle, McpServerConfig, McpServerEntry, add_client_servers,
     get_mcp_tool_exposure, load_mcp_config, mcp_namespace,
@@ -47,7 +49,9 @@ pub use naming::{create_mcp_tool_name, server_key};
 pub use output::{McpToolDetails, McpToolOutput, convert_mcp_result};
 pub use registered::{McpServerRegistry, RegisteredMcpServer};
 pub use resources::{McpResourceServer, McpResourceTool, create_mcp_resource_tools};
-pub use section::{MCP_SERVERS_SECTION, McpServerListing, render_servers_section};
+pub use section::{
+    MCP_SERVERS_SECTION, McpServerListing, mcp_namespace_description, mcp_server_summary, render_servers_section,
+};
 pub use tools::{McpTool, McpToolOptions, ToolAnnotations, ToolExposure, ToolNamespace, to_tool_exposure};
 pub use transport::http::{ReconnectOptions, StreamableHttpOptions, StreamableHttpTransport};
 pub use transport::memory::{InMemoryTransport, in_memory_pair};

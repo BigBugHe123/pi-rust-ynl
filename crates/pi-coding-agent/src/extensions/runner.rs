@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use futures::future::BoxFuture;
 use pi_agent::{ToolContext, ToolUpdateCallback};
-use pi_ai::{ApiProvider, EventSender};
+use pi_ai::ApiProvider;
 use pi_js::{HostFunction, HostValue, JsBackend, JsError, JsHandle, JsRef, JsRuntime, JsRuntimeOptions};
 use pi_mcp::McpServerRegistry;
 use serde_json::{Value, json};
@@ -23,6 +23,7 @@ use super::registry::Registry;
 use super::{modules, ops};
 use crate::agent_session::{AgentSession, AgentSessionRuntime, ModelRuntime, lock};
 use crate::extension_ui::{ExtensionMode, ExtensionUi, NoOpExtensionUi};
+use crate::platform::process::NextProgram;
 
 /// A failed extension handler (upstream `ExtensionError`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +34,9 @@ pub struct ExtensionError {
     pub stack: Option<String>,
 }
 
+/// The path of the load error a failed `load` call reports in place of per-file errors.
+pub(crate) const RUNTIME_LOAD_ERROR_PATH: &str = "<runtime>";
+
 /// An extension that could not load.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExtensionLoadError {
@@ -41,7 +45,8 @@ pub struct ExtensionLoadError {
 }
 
 pub type ExtensionErrorFn = Arc<dyn Fn(&ExtensionError) + Send + Sync>;
-pub type ShutdownFn = Arc<dyn Fn() + Send + Sync>;
+/// `ctx.shutdown()`, with the program to start in place of pi (`then`).
+pub type ShutdownFn = Arc<dyn Fn(Option<NextProgram>) + Send + Sync>;
 
 /// What the running mode supplies (upstream `ExtensionBindings`).
 #[derive(Clone)]
@@ -51,9 +56,10 @@ pub struct ExtensionBindings {
     /// Runs `ctx.newSession()`, `fork()`, `switchSession()`, and `reload()`; without it they do
     /// nothing and report not cancelled, as upstream's defaults.
     pub runtime: Option<Weak<AgentSessionRuntime>>,
+    /// Only the interactive mode starts the program; the others have no terminal to hand over.
     pub shutdown: Option<ShutdownFn>,
     /// `ctx.abort()`; the session's abort when unset.
-    pub abort: Option<ShutdownFn>,
+    pub abort: Option<Arc<dyn Fn() + Send + Sync>>,
     pub on_error: Option<ExtensionErrorFn>,
 }
 
@@ -81,9 +87,12 @@ pub struct ExtensionRunner {
     js: JsHandle,
     runtime: Mutex<Option<JsRuntime>>,
     host: OnceLock<JsRef>,
+    loaders: Vec<PathBuf>,
     backend: JsBackend,
     /// The `--extension-runtime` choice, passed on to the runner a reload starts.
     requested_runtime: OnceLock<ExtensionRuntime>,
+    /// Whether the load that started the runner asked for Node, before any fallback to QuickJS.
+    wants_node: OnceLock<bool>,
     /// The mode the session binds later; `config.info` reports it while extensions load.
     load_mode: OnceLock<crate::extension_ui::ExtensionMode>,
     cwd: PathBuf,
@@ -101,11 +110,13 @@ pub struct ExtensionRunner {
     ids: AtomicU64,
     pub(crate) signals: Mutex<HashMap<u64, CancellationToken>>,
     pub(crate) updates: Mutex<HashMap<u64, ToolUpdateCallback>>,
-    pub(crate) sinks: Mutex<HashMap<u64, EventSender>>,
+    pub(crate) sinks: Mutex<HashMap<u64, super::convert::JsSink>>,
     pub(crate) custom_done: Mutex<HashMap<u64, oneshot::Sender<Value>>>,
     pub(crate) data: Mutex<HashMap<u64, DataFn>>,
     pub(crate) nested: Mutex<HashMap<String, ToolContext>>,
     pub(crate) mcp: McpServerRegistry,
+    /// Namespaces extensions declared with `pi.registerPendingNamespace()`.
+    pub(crate) pending_namespaces: super::pending_namespaces::DeclaredNamespaces,
     model_runtime: Arc<ModelRuntime>,
     /// The runtime of the session an SDK child host serves, set before it binds models.
     selected_runtime: OnceLock<Arc<ModelRuntime>>,
@@ -137,20 +148,46 @@ impl std::fmt::Debug for ExtensionRunner {
     }
 }
 
+/// The files among `entries` that the runtime imports; native programs run on their own.
+fn extension_files(entries: &[super::loader::LoadEntry]) -> Vec<PathBuf> {
+    entries
+        .iter()
+        .filter(|entry| entry.native.is_none() && !entry.is_library())
+        .map(|entry| entry.resolved_path.clone())
+        .collect()
+}
+
+/// The `[{path, error}]` list the host returns.
+fn load_errors_of(value: &Value) -> Vec<ExtensionLoadError> {
+    let Value::Array(errors) = value else { return Vec::new() };
+    errors
+        .iter()
+        .map(|error| ExtensionLoadError {
+            path: error["path"].as_str().unwrap_or_default().to_string(),
+            error: error["error"].as_str().unwrap_or_default().to_string(),
+        })
+        .collect()
+}
+
 fn js_error(error: JsError) -> anyhow::Error {
     anyhow::anyhow!(error.display_with_stack())
 }
 
 impl ExtensionRunner {
     /// Start a JavaScript runtime on `backend` with the host modules; no extension is loaded yet.
+    /// Background threads compile `entries` meanwhile, for the [`Self::load_entries`] that follows.
     pub fn start(
         cwd: &Path,
         agent_dir: &Path,
         model_runtime: Arc<ModelRuntime>,
         backend: JsBackend,
+        entries: &[super::loader::LoadEntry],
     ) -> BoxFuture<'static, anyhow::Result<Arc<Self>>> {
         let (cwd, agent_dir) = (cwd.to_path_buf(), agent_dir.to_path_buf());
-        Box::pin(async move { Self::start_at(cwd, agent_dir, model_runtime, backend).await })
+        let loaders: Vec<_> = entries.iter().filter(|e| e.is_loader()).map(|e| e.resolved_path.clone()).collect();
+        // With loaders, defer prefetch until they have declined a file.
+        let files = if loaders.is_empty() { extension_files(entries) } else { loaders.clone() };
+        Box::pin(async move { Self::start_at(cwd, agent_dir, model_runtime, backend, files, loaders).await })
     }
 
     async fn start_at(
@@ -158,15 +195,32 @@ impl ExtensionRunner {
         agent_dir: PathBuf,
         model_runtime: Arc<ModelRuntime>,
         backend: JsBackend,
+        files: Vec<PathBuf>,
+        loaders: Vec<PathBuf>,
     ) -> anyhow::Result<Arc<Self>> {
         let mut options = JsRuntimeOptions::new(&cwd);
         options.backend = backend.clone();
         options.name = "pi-extensions".into();
         options.virtual_modules = modules::virtual_modules();
         options.env = Some(pi_ai::env::process_env());
-        if matches!(backend, JsBackend::Node { .. }) {
-            options.cache_dir = Some(agent_dir.join("cache").join("pi-js-node"));
+        let startup_output = super::startup_output::STARTUP_OUTPUT.try_with(Arc::clone).ok();
+        if let Some(output) = &startup_output {
+            options.output = output.clone();
+            options.track_node_start =
+                Some(Arc::new(|pid| Box::new(crate::signals::DetachedChildGuard::new(Some(pid)))));
         }
+        options.on_exit = Some(Arc::new(move |code| {
+            pi_tui::process_terminal::restore_active_terminal();
+            if let Some(output) = &startup_output {
+                output.flush_to_terminal();
+            }
+            crate::signals::exit_process(code)
+        }));
+        let cache = match backend {
+            JsBackend::QuickJs => "pi-js",
+            JsBackend::Node { .. } => "pi-js-node",
+        };
+        options.cache_dir = Some(agent_dir.join("cache").join(cache));
         // Host work runs on the caller's runtime, so operations survive the runner they started from.
         options.tokio = tokio::runtime::Handle::try_current().ok();
         let runtime = JsRuntime::new(options).map_err(js_error)?;
@@ -198,8 +252,10 @@ impl ExtensionRunner {
                 js: js.clone(),
                 runtime: Mutex::new(Some(runtime)),
                 host: OnceLock::new(),
+                loaders,
                 backend,
                 requested_runtime: OnceLock::new(),
+                wants_node: OnceLock::new(),
                 load_mode: OnceLock::new(),
                 cwd: cwd.clone(),
                 agent_dir,
@@ -220,6 +276,7 @@ impl ExtensionRunner {
                 data: Mutex::default(),
                 nested: Mutex::default(),
                 mcp: McpServerRegistry::new(),
+                pending_namespaces: Default::default(),
                 model_runtime,
                 selected_runtime: OnceLock::new(),
                 providers: Mutex::default(),
@@ -238,6 +295,7 @@ impl ExtensionRunner {
                 weak: weak.clone(),
             }
         });
+        runner.js.prefetch_modules(std::iter::once(PathBuf::from(modules::host_specifier())).chain(files));
         let module = runner.js.import(modules::host_specifier()).await.map_err(js_error)?;
         let config = json!({ "cwd": cwd.display().to_string() });
         let host = module.call_method_ref("createHost", vec![config.into()]).await.map_err(js_error)?;
@@ -285,6 +343,14 @@ impl ExtensionRunner {
         let _ = self.requested_runtime.set(runtime);
     }
 
+    pub(crate) fn wants_node(&self) -> Option<bool> {
+        self.wants_node.get().copied()
+    }
+
+    pub(crate) fn set_wants_node(&self, node: bool) {
+        let _ = self.wants_node.set(node);
+    }
+
     pub fn cwd(&self) -> &Path {
         &self.cwd
     }
@@ -326,6 +392,27 @@ impl ExtensionRunner {
 
     /// Load extension files in order. Failures are kept as [`Self::load_errors`].
     pub async fn load_entries(&self, entries: &[super::loader::LoadEntry]) {
+        self.load_batch(entries, &Default::default()).await;
+    }
+
+    pub(super) async fn load_batch(&self, entries: &[super::loader::LoadEntry], options: &super::LoadOptions) {
+        if self.loaders.is_empty() {
+            self.js.prefetch_modules(extension_files(entries));
+        }
+        self.load_prefetched(entries, Some(options)).await;
+        self.end_prefetch();
+    }
+
+    pub(crate) fn end_prefetch(&self) {
+        self.js.end_prefetch();
+    }
+
+    /// [`Self::load_entries`] during a prefetch.
+    pub(crate) async fn load_prefetched(
+        &self,
+        entries: &[super::loader::LoadEntry],
+        options: Option<&super::LoadOptions>,
+    ) {
         for entry in entries.iter().filter(|entry| entry.is_library()) {
             let result = super::library::Plugin::load(self, entry).await;
             match result {
@@ -336,18 +423,32 @@ impl ExtensionRunner {
         }
         let entries: Vec<Value> =
             entries.iter().filter(|entry| !entry.is_library()).map(super::loader::LoadEntry::to_json).collect();
-        let errors = match self.call_json("load", vec![Value::Array(entries)]).await {
-            Ok(Value::Array(errors)) => errors
-                .iter()
-                .map(|error| ExtensionLoadError {
-                    path: error["path"].as_str().unwrap_or_default().to_string(),
-                    error: error["error"].as_str().unwrap_or_default().to_string(),
-                })
-                .collect(),
-            Ok(_) => Vec::new(),
-            Err(error) => vec![ExtensionLoadError { path: "<runtime>".into(), error: error.display_with_stack() }],
+        let mut args = vec![Value::Array(entries)];
+        if let Some(options) = options
+            && !self.loaders.is_empty()
+        {
+            args.extend([json!(self.loaders), json!(options.flag_values)]);
+        }
+        let errors = match self.call_json("load", args).await {
+            Ok(errors) => load_errors_of(&errors),
+            Err(error) => {
+                vec![ExtensionLoadError { path: RUNTIME_LOAD_ERROR_PATH.into(), error: error.display_with_stack() }]
+            }
         };
         lock(&self.load_errors).extend(errors);
+    }
+
+    /// Order the loaded extensions as `entries`, which sets the order their handlers run in.
+    pub(crate) async fn order_extensions(&self, entries: &[super::loader::LoadEntry]) {
+        let paths: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
+        let _ = self.call_json("order", vec![json!(paths)]).await;
+    }
+
+    /// Keep a tool or flag that two extensions register as a load error of the later one.
+    pub(crate) async fn add_conflicts(&self) {
+        if let Ok(conflicts) = self.call_json("conflicts", Vec::new()).await {
+            lock(&self.load_errors).extend(load_errors_of(&conflicts));
+        }
     }
 
     pub fn load_errors(&self) -> Vec<ExtensionLoadError> {
@@ -441,6 +542,7 @@ impl ExtensionRunner {
                     () = released.cancelled() => return,
                 }
                 if let Some(runner) = weak.upgrade() {
+                    lock(&runner.watchers).remove(&id);
                     let _ = runner.call_json("abortSignal", vec![json!(id)]).await;
                 }
             });

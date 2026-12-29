@@ -22,6 +22,10 @@ impl AgentSession {
         if matches!(event, AgentEvent::AgentStart) && self.abort_requested() {
             self.agent.abort();
         }
+        // A run's first request takes the projection whole.
+        if matches!(event, AgentEvent::AgentStart) {
+            lock(&self.state).projection_sync = None;
+        }
         if let AgentEvent::MessageStart { message: Message::User(user) } = event {
             self.dequeue_user_text(&user.content);
         }
@@ -56,13 +60,15 @@ impl AgentSession {
 
     /// Remove a delivered steering or follow-up message from its display queue.
     fn dequeue_user_text(&self, content: &UserContent) {
-        let text = content_text(content);
+        let mut text = content_text(content);
         let changed = {
             let mut state = lock(&self.state);
             state.overflow_recovery_attempted = false;
-            if text.is_empty() {
-                false
-            } else if let Some(index) = state.steering.iter().position(|queued| *queued == text) {
+            // The queues show a message's text without the hints its images added.
+            if let Some(index) = state.queued_image_hints.iter().position(|(hinted, _)| *hinted == text) {
+                text = state.queued_image_hints.remove(index).1;
+            }
+            if let Some(index) = state.steering.iter().position(|queued| *queued == text) {
                 state.steering.remove(index);
                 true
             } else if let Some(index) = state.follow_up.iter().position(|queued| *queued == text) {
@@ -87,11 +93,12 @@ impl AgentSession {
 
     fn persist_message_end(&self, message: &Message) {
         let reserved = lock(&self.extensions.message_entry_id).take();
+        let mut session = self.session_manager();
+        let before = super::ProjectionSync::of(&session, 0);
         let entry_id = match message {
             Message::Custom(custom) if custom.role == CustomMessage::ROLE => {
                 let parsed = CustomMessage::from_message(message);
                 parsed.and_then(|custom| {
-                    let mut session = self.session_manager();
                     let appended = session.append_custom_message_entry(
                         &custom.custom_type,
                         custom.content,
@@ -102,8 +109,19 @@ impl AgentSession {
                 })
             }
             Message::Custom(_) => None,
-            _ => report_save_error(self.session_manager().append_message_as(reserved, message)),
+            _ => report_save_error(session.append_message_as(reserved, message)),
         };
+        let after = super::ProjectionSync::of(&session, 0);
+        drop(session);
+        // The loop appended this message as it finalized it, and the session stored it: they stay
+        // in step. A message the session did not store, or one it stores as a new entry, as a
+        // custom message with its own timestamp, leaves them apart until the next projection.
+        {
+            let mirrored = entry_id.is_some() && !matches!(message, Message::Custom(_));
+            let mut state = lock(&self.state);
+            let sync = state.projection_sync.take();
+            state.projection_sync = sync.filter(|_| mirrored).and_then(|sync| sync.appended(&before, after));
+        }
         match message {
             Message::Assistant(assistant) => {
                 let finished_retry = {

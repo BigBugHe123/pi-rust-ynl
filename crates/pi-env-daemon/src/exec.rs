@@ -3,8 +3,8 @@
 use crate::decode::{StreamDecoder, count_newlines};
 use crate::errors::Failure;
 use crate::frame::{EVENT, Frame};
-use crate::output::Output;
-use crate::sys;
+use crate::output::{Gate, Output};
+use crate::sys::{self, CommandTransport, SHELL_COMMAND_ENV_VAR};
 use crate::window::{Pending, Window};
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -160,34 +160,40 @@ impl Spill {
     }
 }
 
-fn spawn(request: &ExecRequest, program: &str, args: &[String], piped_stdin: bool) -> std::io::Result<Child> {
+fn spawn(
+    request: &ExecRequest,
+    env: &Map<String, Value>,
+    program: &str,
+    args: &[String],
+    piped_stdin: bool,
+) -> std::io::Result<Child> {
     let mut command = Command::new(program);
     command
         .current_dir(&request.cwd)
         .stdin(if piped_stdin { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    sys::configure(&mut command, args, &request.env, request.inherit_env);
+    sys::configure(&mut command, args, env, request.inherit_env);
     let child = command.spawn()?;
     sys::after_spawn(&child);
     Ok(child)
 }
 
-/// Read one pipe on its own thread. Without an output window, reading waits while too much output is unsent.
+/// Read one pipe on its own thread. With `gate` (no output window), reading waits while too much output is unsent.
 fn spawn_reader(
     stream: usize,
     pipe: impl sys::Pipe + Send + 'static,
     sender: Sender<Message>,
     stop: Arc<AtomicBool>,
-    output: Option<Arc<Output>>,
-) -> JoinHandle<()> {
-    thread::spawn(move || {
+    gate: Option<Gate>,
+) -> std::io::Result<JoinHandle<()>> {
+    thread::Builder::new().spawn(move || {
         sys::read_pipe(pipe, &stop, |bytes| {
-            let delivered = sender.send(Message::Data(stream, bytes.to_vec())).is_ok();
-            if let Some(output) = &output {
-                output.wait_for_room(&stop);
+            let deliver = || sender.send(Message::Data(stream, bytes.to_vec())).is_ok();
+            match &gate {
+                Some(gate) => gate.pass(&stop, deliver),
+                None => deliver(),
             }
-            delivered
         });
         let _ = sender.send(Message::Eof(stream));
     })
@@ -215,16 +221,23 @@ pub fn run(
     if control.aborted.load(Ordering::SeqCst) {
         return Err(Failure::new("aborted", "aborted"));
     }
-    // A string runs through the shell (as its last argument, or on stdin for legacy WSL bash); argv runs directly.
+    // A string runs through the shell (as its last argument, on stdin for legacy WSL bash, or in an environment
+    // variable for bash on Windows); argv runs directly.
+    let mut env = std::borrow::Cow::Borrowed(&request.env);
     let (program, args, stdin_command) = match (&request.command, &request.argv) {
         (Some(command), _) => {
             let shell = sys::shell_config(request.shell_path.as_deref())?;
             let mut args = shell.args;
-            if shell.command_on_stdin {
-                (shell.program, args, Some(command.clone()))
-            } else {
-                args.push(command.clone());
-                (shell.program, args, None)
+            match shell.transport {
+                CommandTransport::Argv => {
+                    args.push(command.clone());
+                    (shell.program, args, None)
+                }
+                CommandTransport::Stdin => (shell.program, args, Some(command.clone())),
+                CommandTransport::Env => {
+                    env.to_mut().insert(SHELL_COMMAND_ENV_VAR.into(), Value::String(command.clone()));
+                    (shell.program, args, None)
+                }
             }
         }
         (None, Some(argv)) => match argv.split_first() {
@@ -239,7 +252,7 @@ pub fn run(
             format!("Working directory does not exist: {}\nCannot execute bash commands.", request.cwd),
         ));
     }
-    let mut child = spawn(&request, &program, &args, stdin_command.is_some())
+    let mut child = spawn(&request, &env, &program, &args, stdin_command.is_some())
         .map_err(|error| Failure::new("spawn_error", error.to_string()))?;
     if let (Some(command), Some(mut stdin)) = (stdin_command, child.stdin.take()) {
         let _ = stdin.write_all(command.as_bytes());
@@ -249,18 +262,47 @@ pub fn run(
     let deadline = request.timeout.map(|timeout| Instant::now() + timeout);
     let stop = Arc::new(AtomicBool::new(false));
     // Without a window, output is not coalesced; reading then waits for the link.
-    let gate = if request.window.is_none() { Some(output.clone()) } else { None };
-    let readers = [
-        spawn_reader(0, child.stdout.take().unwrap(), sender.clone(), stop.clone(), gate.clone()),
-        spawn_reader(1, child.stderr.take().unwrap(), sender.clone(), stop.clone(), gate),
-    ];
+    let gate = if request.window.is_none() { Some(Gate::new(output)) } else { None };
+    // A thread that cannot start (a task limit) fails the command; the started child is killed and reaped.
+    let abandon = |mut child: Child, readers: &[JoinHandle<()>], error: std::io::Error| {
+        stop.store(true, Ordering::SeqCst);
+        for reader in readers {
+            sys::interrupt_reader(reader);
+        }
+        kill_group(pid);
+        // On Windows the group kill spawns taskkill, which can fail under the same limit; kill the child directly.
+        let _ = child.kill();
+        let _ = child.wait();
+        groups.lock().unwrap().remove(&pid);
+        Failure::new("spawn_error", error.to_string())
+    };
+    let mut readers = Vec::with_capacity(2);
+    let stdout = child.stdout.take().unwrap();
+    match spawn_reader(0, stdout, sender.clone(), stop.clone(), gate.clone()) {
+        Ok(reader) => readers.push(reader),
+        Err(error) => return Err(abandon(child, &readers, error)),
+    }
+    let stderr = child.stderr.take().unwrap();
+    match spawn_reader(1, stderr, sender.clone(), stop.clone(), gate.clone()) {
+        Ok(reader) => readers.push(reader),
+        Err(error) => return Err(abandon(child, &readers, error)),
+    }
+    // The waiter receives the child once it runs, so a waiter that cannot start leaves the child here to reap.
+    let (give, take) = mpsc::channel::<Child>();
     let waiter = sender.clone();
-    thread::spawn(move || {
+    let started = thread::Builder::new().spawn(move || {
+        let Ok(mut child) = take.recv() else {
+            return;
+        };
         let _ = waiter.send(match child.wait() {
             Ok(status) => Message::Exit(status),
             Err(error) => Message::WaitFailed(error.to_string()),
         });
     });
+    if let Err(error) = started {
+        return Err(abandon(child, &readers, error));
+    }
+    let _ = give.send(child);
     drop(sender);
 
     let mut decoders = [StreamDecoder::new(), StreamDecoder::new()];
@@ -319,8 +361,13 @@ pub fn run(
             break;
         }
         if idle_until.is_some_and(|idle| now >= idle) {
-            // A descendant may hold the pipes open after the process exited; stop waiting for it.
-            break;
+            // Silence while the link holds a reader up is not the end of the output: the pipe may hold more.
+            if gate.as_ref().is_some_and(Gate::held) {
+                idle_until = Some(now + EXIT_STDIO_GRACE);
+            } else {
+                // A descendant may hold the pipes open after the process exited; stop waiting for it.
+                break;
+            }
         }
         if let Some(pending) = &mut pending
             && !pending.is_empty()
@@ -354,7 +401,8 @@ pub fn run(
                 if spill.as_ref().is_some_and(|spill| spill.failed.is_some()) {
                     kill(&mut killed);
                 }
-                if status.is_some() {
+                // After a kill, a descendant it missed may never stop printing.
+                if status.is_some() && !killed {
                     idle_until = Some(Instant::now() + EXIT_STDIO_GRACE);
                 }
             }

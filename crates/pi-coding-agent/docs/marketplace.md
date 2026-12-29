@@ -14,6 +14,8 @@ Search checks names, descriptions, and tags. Results show the release tag of eac
 
 In interactive mode, `/extensions` shows the installed extensions and the marketplace. You can search, install, update, remove, enable, and disable extensions there. The [/extensions](commands.md#extensions) section gives the keys.
 
+The Installed tab shows **Native port** for a running npm extension when the signed marketplace index lists its exact installed version under `npmParity` and a compatible binary is available. Pi doesn't suggest partial ports or ports you already installed. To switch, disable the npm package, install the suggested extension from Marketplace, and reload. Pi never switches automatically.
+
 ## Install an extension
 
 ```sh
@@ -60,7 +62,7 @@ The default agent directory is `~/.pi/agent`. Set `PI_CODING_AGENT_DIR` to use a
 
 | Path under the agent directory | Contents |
 | --- | --- |
-| `marketplace/packages/<name>/package.json` | The generated manifest, with a `pi.native` command and arguments |
+| `marketplace/packages/<name>/package.json` | The generated manifest, with a `pi.native` command and arguments, and the [shell commands](cli.md#commands-from-extensions) of the extension |
 | `marketplace/bin/<tag>/<target>/` | Binaries shared by extensions from the same release |
 
 The default index comes from releases of `yannelli/pi-rust-extensions` on GitHub.

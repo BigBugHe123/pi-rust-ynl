@@ -3,10 +3,10 @@
 //! the full output. Results become `bashExecution` messages.
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use pi_durable::env::local::{SessionChild, SessionCommand};
 use regex::Regex;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
@@ -128,7 +128,7 @@ fn spawn_reader(mut stream: impl AsyncRead + Unpin + Send + 'static, sender: mps
     });
 }
 
-async fn kill_process_tree(child: &mut tokio::process::Child) {
+async fn kill_process_tree(child: &mut SessionChild) {
     #[cfg(unix)]
     if let Some(pid) = child.id() {
         crate::signals::kill_process_tree(pid);
@@ -186,24 +186,12 @@ pub async fn execute_bash_command(
     on_chunk: &mut (dyn FnMut(&str) + Send),
 ) -> anyhow::Result<BashResult> {
     let config = crate::tools::bash_shell_config(shell_path)?;
-    let from_stdin = config.transport == crate::tools::CommandTransport::Stdin;
-    let mut process = tokio::process::Command::new(&config.shell);
+    let mut process = SessionCommand::new(&config.shell);
     for name in SESSION_VARIABLES {
         process.env_remove(name);
     }
-    process.args(&config.args);
-    if !from_stdin {
-        process.arg(command);
-    }
-    process
-        .current_dir(cwd)
-        .envs(pi_ai::env::child_process_env())
-        .stdin(if from_stdin { Stdio::piped() } else { Stdio::null() })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(unix)]
-    pi_durable::env::local::run_in_new_session(&mut process);
+    process.current_dir(cwd).envs(pi_ai::env::child_process_env()).kill_on_drop(true);
+    config.pass_command(&mut process, command);
     let mut child = process.spawn().map_err(|error| anyhow::anyhow!("Failed to start shell: {error}"))?;
     let _tracked = crate::signals::DetachedChildGuard::new(child.id());
     if let Some(mut stdin) = child.stdin.take() {
@@ -253,7 +241,8 @@ pub async fn execute_bash_command(
             chunk = receiver.recv(), if !streams_done => match chunk {
                 Some(data) => {
                     feed(&mut collector, &data, false);
-                    if status_done {
+                    // After a cancel, a descendant the kill missed may never stop printing.
+                    if status_done && !cancelled {
                         idle_deadline = tokio::time::Instant::now() + POST_EXIT_IDLE;
                     }
                 }
@@ -416,6 +405,29 @@ mod tests {
         assert!(result.output.trim_end().ends_with("\n30000"));
         let full = std::fs::read_to_string(result.full_output_path.unwrap()).unwrap();
         assert!(full.starts_with("1\n2\n") && full.ends_with("30000\n"));
+    }
+
+    /// Upstream #12340: Git Bash cut long commands.
+    #[tokio::test]
+    async fn runs_the_whole_of_a_long_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let command = format!("echo START # {}\necho DONE", "a ".repeat(10_000));
+        let result = execute_bash_command(&command, dir.path(), None, &cancel, &mut |_: &str| {}).await.unwrap();
+        assert_eq!((result.output.as_str(), result.exit_code), ("START\nDONE\n", Some(0)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn cancellation_ends_while_an_escaped_process_keeps_printing() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        let trigger = cancel.clone();
+        let mut on_data = move |_: &str| trigger.cancel();
+        let command = "setsid sh -c 'while :; do echo x; sleep 0.01; done' & sleep 30";
+        let run = execute_bash_command(command, dir.path(), None, &cancel, &mut on_data);
+        let result = tokio::time::timeout(Duration::from_secs(10), run).await.expect("cancelled command ends");
+        assert!(result.unwrap().cancelled);
     }
 
     #[tokio::test]

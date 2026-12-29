@@ -36,7 +36,11 @@ fn pi(root: &Path, args: &[&str]) -> Command {
 }
 
 fn spawn(root: &Path, args: &[&str]) -> (Child, Client<ChildStdin>) {
-    let mut child = pi(root, args).spawn().unwrap();
+    spawn_command(&mut pi(root, args))
+}
+
+fn spawn_command(command: &mut Command) -> (Child, Client<ChildStdin>) {
+    let mut child = command.spawn().unwrap();
     let stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let (sender, lines) = unbounded_channel();
@@ -53,6 +57,33 @@ async fn exit(mut child: Child, client: Client<ChildStdin>) -> Option<i32> {
     drop(client);
     let status = tokio::time::timeout(std::time::Duration::from_secs(20), child.wait()).await;
     status.expect("exits once stdin closes").unwrap().code()
+}
+
+#[tokio::test]
+async fn cli_and_acp_report_the_same_version() {
+    let root = tempfile::tempdir().unwrap();
+    setup(root.path(), "http://127.0.0.1:9/v1");
+    let installed = env!("CARGO_PKG_VERSION");
+    for (flag, value, expected) in [
+        ("--version", None, pi_ai::UPSTREAM_PI_VERSION),
+        ("--version", Some("1"), pi_ai::UPSTREAM_PI_VERSION),
+        ("-v", Some("true"), pi_ai::UPSTREAM_PI_VERSION),
+        ("-v", Some("0"), installed),
+    ] {
+        let env = value.map(|value| ("PI_REPORT_UPSTREAM_VERSION", value));
+        let output = pi(root.path(), &[flag]).envs(env).output().await.unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("{expected}\n"));
+
+        let mut command = pi(root.path(), &["--mode", "acp", "--model", "mock-model"]);
+        let (child, mut client) = spawn_command(command.envs(env));
+        let init = client.request("initialize", json!({"protocolVersion": 1})).await;
+        assert_eq!(init["result"]["agentInfo"]["version"], expected);
+        let created = client.request("session/new", json!({"cwd": root.path().join("work"), "mcpServers": []})).await;
+        let info = created["result"]["_meta"]["piAcp"]["startupInfo"].as_str().unwrap();
+        assert!(info.starts_with(&format!("pi v{expected}\n")), "{info}");
+        assert_eq!(exit(child, client).await, Some(0));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -115,6 +146,36 @@ async fn new_session_requires_auth_without_models() {
         "Authentication required: Configure an API key or log in with an OAuth provider."
     );
     assert_eq!(created["error"]["data"]["authMethods"][0]["id"], "pi_terminal_login");
+    assert_eq!(exit(child, client).await, Some(0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn new_session_answers_with_a_quickjs_extension_and_piped_stdin() {
+    let root = tempfile::tempdir().unwrap();
+    setup(root.path(), "http://127.0.0.1:9/v1");
+    // The `node:process` facade reads `process.stdin`, and the QuickJS runtime that evaluates it
+    // starts while the ACP reader waits on stdin. The stdin tty probe must already be cached by
+    // then: std's Windows fallback would otherwise block on the pipe and hang `session/new`.
+    let extension = root.path().join("work/extension.js");
+    std::fs::write(
+        &extension,
+        r#"
+import process from "node:process";
+if (process.stdin.fd !== 0) throw new Error("stdin.fd");
+export default function () {}
+"#,
+    )
+    .unwrap();
+    let work = root.path().join("work");
+    let extension = extension.to_str().unwrap();
+    let (child, mut client) = spawn(
+        root.path(),
+        &["--mode", "acp", "--extension-runtime", "quickjs", "--extension", extension, "--model", "mock-model"],
+    );
+    client.request("initialize", json!({"protocolVersion": 1})).await;
+    let created = client.request("session/new", json!({"cwd": work, "mcpServers": []})).await;
+    let session_id = created["result"]["sessionId"].as_str().expect("session id");
+    assert!(!session_id.is_empty(), "{created}");
     assert_eq!(exit(child, client).await, Some(0));
 }
 

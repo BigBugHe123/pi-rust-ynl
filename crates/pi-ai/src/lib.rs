@@ -18,11 +18,13 @@ pub mod providers;
 pub mod registry;
 pub mod request;
 pub mod retry;
+pub mod session_resources;
 pub mod simple_options;
 pub mod sse;
 pub mod stream;
 pub mod streaming_json;
 pub mod telemetry;
+pub mod thinking_modes;
 pub mod transcript;
 pub mod types;
 pub mod usage;
@@ -45,6 +47,7 @@ pub use provider_options::{
     AzureOptions, BedrockOptions, MfaCodeProvider, MfaPrompt, ReasoningSummary, ThinkingDisplay, VertexOptions,
     set_mfa_code_provider,
 };
+pub use providers::openai_responses::settle_background_responses;
 pub use registry::{
     ApiProvider, CacheRetention, DeferredOptions, ProviderResponse, StreamOptions, ThinkingBudgets, Transport,
     api_provider, cancel_deferred, complete, fetch_deferred, http_client, payload_hook, register_api_provider, stream,
@@ -52,7 +55,8 @@ pub use registry::{
 };
 pub use request::RequestOptions;
 pub use stream::{
-    AssistantMessageEvent, AssistantMessageEventStream, EventSender, MessageBuilder, error_stream, event_channel,
+    AssistantMessageEvent, AssistantMessageEventStream, DeltaEvents, EventSender, MessageBuilder, Partial,
+    error_stream, event_channel,
 };
 pub use streaming_json::{JsonChange, JsonPath, PathSegment, StreamingJsonParser, ToolCallArgumentsStream};
 pub use telemetry::AI_TELEMETRY_SCHEMA;

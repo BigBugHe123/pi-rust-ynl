@@ -179,7 +179,22 @@ pub fn parse_message_lenient(value: &Value) -> Option<Message> {
         return Some(message);
     }
     let mut object = value.as_object()?.clone();
-    let role = object.get("role")?.as_str()?.to_string();
+    // Compaction checkpoints written without a role are still system messages. Older
+    // files store the bare `SystemMessage`, whose `sections`/tool fields are skipped
+    // when absent, so a checkpoint with none of them is just `{content, timestamp}` —
+    // message entries always carried a role, so nothing else is written role-less.
+    let role = match object.get("role").and_then(Value::as_str) {
+        Some(role) => role.to_string(),
+        None if object.contains_key("content")
+            && object.keys().all(|key| {
+                ["content", "timestamp", "sections", "toolsAdded", "toolsRemoved"].contains(&key.as_str())
+            }) =>
+        {
+            "system".to_string()
+        }
+        None => return None,
+    };
+    object.insert("role".into(), Value::String(role.clone()));
     let empty_content = if role == "system" { Value::String(String::new()) } else { Value::Array(Vec::new()) };
     if object.get("content").is_none_or(Value::is_null) {
         object.insert("content".into(), empty_content);
@@ -211,14 +226,21 @@ pub fn parse_message_lenient(value: &Value) -> Option<Message> {
 }
 
 /// One session entry: base fields, a typed view, and the stored JSON object.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Entry {
     kind: String,
     id: String,
     parent_id: Option<String>,
     timestamp: String,
-    data: EntryData,
+    data: std::sync::OnceLock<EntryData>,
     raw: FileEntry,
+}
+
+impl PartialEq for Entry {
+    fn eq(&self, other: &Self) -> bool {
+        // All other fields are derived from this immutable object.
+        self.raw == other.raw
+    }
 }
 
 fn string_field(raw: &FileEntry, key: &str) -> Option<String> {
@@ -235,9 +257,31 @@ impl Entry {
             parent_id: string_field(&raw, "parentId"),
             timestamp: string_field(&raw, "timestamp").unwrap_or_default(),
             kind,
-            data,
+            data: data.into(),
             raw,
         }
+    }
+
+    pub(super) fn from_loaded(raw: FileEntry) -> Self {
+        let mut entry = Self::from_raw(raw);
+        // Only discard a validated view that round-trips without normalization or unknown fields.
+        if let Some(EntryData::Message(message @ Message::ToolResult(result))) = entry.data.get()
+            && result.usage.is_none()
+            && result.details.is_none()
+            && result.nested_calls.is_none()
+            && matches!(result.content.as_slice(), [pi_ai::ContentBlock::Text { text_signature: None, .. }])
+            && entry.raw.len() == 5
+            && ["type", "id", "parentId", "timestamp", "message"].iter().all(|key| entry.raw.contains_key(*key))
+            && serde_json::to_value(message).ok().as_ref() == entry.raw.get("message")
+        {
+            entry.data.take();
+        }
+        entry
+    }
+
+    /// An absent view is a validated tool result with no usage or other session metadata.
+    pub(crate) fn metadata_view(&self) -> Option<&EntryData> {
+        self.data.get()
     }
 
     /// Build an entry from `(key, value)` pairs in write order; `None` values are left out.
@@ -266,7 +310,7 @@ impl Entry {
     }
 
     pub fn data(&self) -> &EntryData {
-        &self.data
+        self.data.get_or_init(|| parse_data(&self.kind, &self.raw))
     }
 
     /// The stored JSON object, in file key order.
@@ -280,21 +324,21 @@ impl Entry {
 
     /// The stored message of a `message` entry.
     pub fn message(&self) -> Option<&Message> {
-        match &self.data {
+        match self.data() {
             EntryData::Message(message) => Some(message),
             _ => None,
         }
     }
 
     pub fn compaction(&self) -> Option<&CompactionEntry> {
-        match &self.data {
+        match self.metadata_view()? {
             EntryData::Compaction(compaction) => Some(compaction),
             _ => None,
         }
     }
 
     pub fn branch_summary(&self) -> Option<&BranchSummaryEntry> {
-        match &self.data {
+        match self.metadata_view()? {
             EntryData::BranchSummary(summary) => Some(summary),
             _ => None,
         }
@@ -302,7 +346,11 @@ impl Entry {
 
     /// Whether this is a message entry whose message has `role`.
     pub fn is_message_role(&self, role: &str) -> bool {
-        self.message().is_some_and(|message| message.role() == role)
+        match self.metadata_view() {
+            None => role == "toolResult",
+            Some(EntryData::Message(message)) => message.role() == role,
+            _ => false,
+        }
     }
 
     /// A copy with `key` set (or removed for `None`), keeping its position in the object.
@@ -388,5 +436,16 @@ mod tests {
         assert_eq!(message.usage.input, 1);
         let user = parse_message_lenient(&json!({"role": "user", "content": null})).unwrap();
         assert!(matches!(user, Message::User(user) if user.content.text().is_empty()));
+        // Role-less compaction checkpoints from older files are system messages.
+        let checkpoint =
+            parse_message_lenient(&json!({"content": "", "sections": {"preamble": "hi"}, "timestamp": 3})).unwrap();
+        assert!(matches!(checkpoint, Message::System(system) if system.timestamp == 3));
+        // A checkpoint with no sections or tool changes serializes as content + timestamp only.
+        let bare = parse_message_lenient(&json!({"content": "hi", "timestamp": 3})).unwrap();
+        assert!(matches!(bare, Message::System(system) if system.timestamp == 3));
+        assert!(parse_message_lenient(&json!({"content": "hi", "toolCallId": "c1"})).is_none());
     }
 }
+
+#[cfg(test)]
+mod loaded_tests;

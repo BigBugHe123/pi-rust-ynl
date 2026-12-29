@@ -4,6 +4,7 @@
 
 pub mod autocomplete;
 pub mod backend;
+mod builtin_render;
 pub mod component;
 pub(crate) mod convert;
 pub mod inline;
@@ -25,9 +26,12 @@ mod ops_sdk_settings;
 mod ops_sdk_storage;
 mod ops_session;
 mod ops_ui;
+mod pending_namespaces;
 mod provider;
 mod provider_hooks;
 pub mod registry;
+#[cfg(test)]
+mod registry_flush_tests;
 mod replace;
 pub mod rpc;
 pub mod runner;
@@ -37,6 +41,7 @@ mod session;
 #[cfg(test)]
 mod session_entries_tests;
 pub(crate) mod shell;
+pub(crate) mod startup_output;
 pub mod tool;
 mod tui_hooks;
 pub mod vendor;
@@ -50,7 +55,8 @@ pub use registry::{
 pub use runner::{
     ExtensionBindings, ExtensionError, ExtensionErrorFn, ExtensionLoadError, ExtensionRunner, ShutdownFn,
 };
-pub use session::{LoadOptions, LoadedExtensions, load_extensions};
+pub(crate) use session::load_with_flags;
+pub use session::{LoadOptions, LoadedExtensions, load_extensions, load_extensions_after, load_extensions_unfinished};
 pub use tool::ExtensionTool;
 pub use tui_hooks::{MESSAGE_DISPLAY_LIMIT, TerminalInputVerdict, ToolRenderRequest, ToolRendererInfo};
 

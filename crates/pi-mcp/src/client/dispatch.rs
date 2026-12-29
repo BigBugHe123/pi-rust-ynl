@@ -10,7 +10,8 @@ use tokio_util::sync::CancellationToken;
 use super::{CloseListener, ErrorListener, Inner, Listeners, NotificationListener, Shared};
 use crate::client::ClientState;
 use crate::error::{McpError, codes};
-use crate::jsonrpc::{JsonRpcErrorObject, JsonRpcId, JsonRpcMessage};
+use crate::jsonrpc::{JsonRpcErrorObject, JsonRpcId, JsonRpcMessage, normalize_own_request_id};
+use crate::stateless::{read_subscription_filter, subscription_id_of};
 use crate::transport::{SharedTransport, TransportEvent};
 use crate::types::ProgressNotification;
 
@@ -63,12 +64,13 @@ impl Drop for PendingGuard<'_> {
 pub(super) async fn wait_for_response(
     transport: &SharedTransport,
     message: &JsonRpcMessage,
+    headers: &[(String, String)],
     mut receiver: oneshot::Receiver<Result<Value, McpError>>,
     notify: &Notify,
     timeout: Duration,
     cancel: &CancellationToken,
 ) -> Outcome {
-    let send = transport.send(message);
+    let send = transport.send_with_headers(message, headers);
     tokio::pin!(send);
     let mut sent = false;
     let limit = if timeout.is_zero() { Duration::from_secs(u32::MAX as u64) } else { timeout };
@@ -102,7 +104,7 @@ impl Inner {
         self.listeners.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn emit_error(&self, error: &McpError) {
+    pub(super) fn emit_error(&self, error: &McpError) {
         let listeners: Vec<ErrorListener> =
             self.listeners().errors.iter().map(|(_, listener)| listener.clone()).collect();
         for listener in listeners {
@@ -172,7 +174,7 @@ impl Inner {
     fn handle_message(self: &Arc<Self>, message: JsonRpcMessage) {
         match message {
             JsonRpcMessage::Response { id, result } => {
-                let entry = self.shared().pending.remove(&id);
+                let entry = self.shared().pending.remove(&normalize_own_request_id(id.clone()));
                 match entry {
                     Some(entry) => {
                         let _ = entry.sender.send(result.map_err(McpError::from));
@@ -192,11 +194,24 @@ impl Inner {
     fn handle_notification(&self, method: &str, params: Option<&Value>) {
         match method {
             "notifications/progress" => self.handle_progress(params),
+            // Servers cancel requests they sent, and on the stateless revision end subscriptions this way.
             "notifications/cancelled" => {
                 let id = params
                     .and_then(|params| serde_json::from_value::<JsonRpcId>(params.get("requestId")?.clone()).ok());
-                if let Some(token) = id.and_then(|id| self.shared().incoming.get(&id).cloned()) {
-                    token.cancel();
+                if let Some(id) = id {
+                    if let Some(token) = self.shared().incoming.get(&id).cloned() {
+                        token.cancel();
+                    }
+                    self.end_subscription(&normalize_own_request_id(id));
+                }
+            }
+            "notifications/subscriptions/acknowledged" => {
+                let id = subscription_id_of(params)
+                    .and_then(|id| serde_json::from_value::<JsonRpcId>(id.clone()).ok())
+                    .map(normalize_own_request_id);
+                let acknowledge = id.and_then(|id| self.shared().subscriptions.get_mut(&id)?.acknowledge.take());
+                if let Some(acknowledge) = acknowledge {
+                    let _ = acknowledge.send(read_subscription_filter(params));
                 }
             }
             _ => {}
@@ -212,13 +227,23 @@ impl Inner {
         }
     }
 
+    /// The server ended a subscription: its request settles without an error of the subscription.
+    fn end_subscription(&self, id: &JsonRpcId) {
+        let ended = self.shared().subscriptions.get(id).map(|subscription| subscription.ended_by_server.clone());
+        if let Some(ended) = ended {
+            ended.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.cancel_pending(id, McpError::ConnectionClosed("MCP subscription ended".into()), None);
+        }
+    }
+
     fn handle_progress(&self, params: Option<&Value>) {
         let Some(progress) =
             params.and_then(|params| serde_json::from_value::<ProgressNotification>(params.clone()).ok())
         else {
             return;
         };
-        let entry = self.shared().pending.get(&progress.progress_token).and_then(|entry| entry.progress.clone());
+        let token = normalize_own_request_id(progress.progress_token.clone());
+        let entry = self.shared().pending.get(&token).and_then(|entry| entry.progress.clone());
         if let Some((notify, on_progress)) = entry {
             notify.notify_one();
             on_progress(&progress);

@@ -2,9 +2,11 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+
+use super::Transpiled;
 
 /// A 1-based line and column in the original file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,7 +19,7 @@ pub struct SourcePosition {
 /// and sorted by generated position.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct PositionMap {
-    tokens: Vec<[u32; 4]>,
+    pub(super) tokens: Vec<[u32; 4]>,
 }
 
 impl PositionMap {
@@ -28,6 +30,19 @@ impl PositionMap {
             .collect();
         tokens.sort_unstable();
         Self { tokens }
+    }
+
+    pub(super) fn insertions(tokens: Vec<[u32; 4]>) -> Self {
+        Self { tokens }
+    }
+
+    pub(super) fn remap(&mut self, input: &Self) {
+        for [_, _, line, column] in &mut self.tokens {
+            if let Some(original) = input.original(*line + 1, *column + 1) {
+                *line = original.line - 1;
+                *column = original.column - 1;
+            }
+        }
     }
 
     /// Map a 1-based generated position to the original one.
@@ -46,35 +61,86 @@ impl PositionMap {
 
 /// The tokens of the map registered for `file`, for `module.findSourceMap`.
 pub(crate) fn registered_tokens(file: &str) -> Option<Vec<[u32; 4]>> {
-    REGISTRY
-        .with(|registry| registry.borrow().get(file).and_then(|entry| entry.map.as_ref().map(|map| map.tokens.clone())))
+    REGISTRY.with(|registry| registry.borrow().get(file).and_then(|entry| entry.map().map(|map| map.tokens.clone())))
 }
 
 struct Registered {
-    map: Option<Rc<PositionMap>>,
+    /// The transpiled file, for its map; `None` when the code is the original text.
+    transpiled: Option<Arc<Transpiled>>,
     /// Characters the loader put before the code on the first line.
     first_line_offset: u32,
+    /// Transformed CLI modules map stack frames one step further than the diagnostic header.
+    stack_map: Option<Box<PositionMap>>,
+}
+
+impl Registered {
+    fn map(&self) -> Option<&PositionMap> {
+        self.transpiled.as_ref()?.map.as_ref()
+    }
+
+    fn original(&self, line: u32, column: u32) -> Option<SourcePosition> {
+        let column = if line == 1 { column.saturating_sub(self.first_line_offset).max(1) } else { column };
+        match self.map() {
+            Some(map) => map.original(line, column),
+            None => Some(SourcePosition { line, column }),
+        }
+    }
 }
 
 thread_local! {
     static REGISTRY: RefCell<HashMap<String, Registered>> = RefCell::new(HashMap::new());
+    static TYPED: RefCell<HashMap<String, HashMap<String, Registered>>> = RefCell::new(HashMap::new());
 }
 
 /// Record how the module named `file` maps back to its source, for stack rewriting.
-pub(crate) fn register_source_map(file: &str, map: Option<Rc<PositionMap>>, first_line_offset: u32) {
+pub(crate) fn register_source_map(file: &str, transpiled: Option<Arc<Transpiled>>, first_line_offset: u32) {
     REGISTRY.with(|registry| {
-        registry.borrow_mut().insert(file.to_string(), Registered { map, first_line_offset });
+        registry.borrow_mut().insert(file.to_string(), Registered { transpiled, first_line_offset, stack_map: None });
     });
 }
 
-/// Rewrite `file:line:col` locations in QuickJS stack frames to original source positions.
-pub(crate) fn remap_stack(stack: &str) -> String {
+pub(super) fn register_input(file: &str, transpiled: Option<Arc<Transpiled>>, stack_map: Option<PositionMap>) {
     REGISTRY.with(|registry| {
-        let registry = registry.borrow();
-        if registry.is_empty() {
-            return stack.to_string();
-        }
-        stack.lines().map(|line| remap_frame(line, &registry)).collect::<Vec<_>>().join("\n")
+        let entry = Registered { transpiled, first_line_offset: 0, stack_map: stack_map.map(Box::new) };
+        registry.borrow_mut().insert(file.to_string(), entry);
+    });
+}
+
+/// Hook sources can differ for each effective import type at the same URL.
+pub(crate) fn register_module_map(
+    file: &str,
+    kind: Option<&str>,
+    transpiled: Option<Arc<Transpiled>>,
+    first_line_offset: u32,
+) {
+    let Some(kind) = kind else { return register_source_map(file, transpiled, first_line_offset) };
+    TYPED.with_borrow_mut(|maps| {
+        let registry = maps.entry(kind.to_owned()).or_default();
+        registry.insert(file.to_owned(), Registered { transpiled, first_line_offset, stack_map: None });
+    });
+}
+
+pub(crate) fn remap_stack(stack: &str) -> String {
+    remap_typed_stack(stack, &[])
+}
+
+/// Rewrite QuickJS stack frames without changing the filenames visible to JavaScript.
+pub(crate) fn remap_typed_stack(stack: &str, types: &[Option<String>]) -> String {
+    REGISTRY.with_borrow(|registry| {
+        TYPED.with_borrow(|typed| {
+            if registry.is_empty() && typed.is_empty() {
+                return stack.to_owned();
+            }
+            stack
+                .lines()
+                .enumerate()
+                .map(|(index, line)| match types.get(index).and_then(Option::as_deref) {
+                    Some(kind) => typed.get(kind).map_or_else(|| line.to_owned(), |maps| remap_frame(line, maps)),
+                    None => remap_frame(line, registry),
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
     })
 }
 
@@ -92,15 +158,27 @@ fn remap_frame(line: &str, registry: &HashMap<String, Registered>) -> String {
     let Some(entry) = registry.get(file) else {
         return line.to_string();
     };
-    let column = if line_number == 1 { column.saturating_sub(entry.first_line_offset).max(1) } else { column };
-    let position = match &entry.map {
-        Some(map) => map.original(line_number, column),
-        None => Some(SourcePosition { line: line_number, column }),
-    };
-    match position {
-        Some(position) => format!("{head}{file}:{}:{}{tail}", position.line, position.column),
+    match entry.original(line_number, column) {
+        Some(position) => {
+            if let Some(map) = &entry.stack_map
+                && let Some(base) = file.strip_suffix("[eval1]")
+                && let Some(original) = map.original(position.line, position.column)
+            {
+                return format!("{head}{base}[eval]:{}:{}{tail}", original.line, original.column);
+            }
+            format!("{head}{file}:{}:{}{tail}", position.line, position.column)
+        }
         None => line.to_string(),
     }
+}
+
+/// The position in the file as written of a QuickJS position in `file`; the same position for a
+/// file the loader did not register.
+pub(crate) fn original_position(file: &str, line: u32, column: u32) -> Option<SourcePosition> {
+    REGISTRY.with(|registry| match registry.borrow().get(file) {
+        Some(entry) => entry.original(line, column),
+        None => Some(SourcePosition { line, column }),
+    })
 }
 
 fn split_location(location: &str) -> Option<(&str, u32, u32)> {
@@ -125,7 +203,15 @@ mod tests {
     #[test]
     fn rewrites_registered_frames_only() {
         let map = PositionMap { tokens: vec![[1, 0, 4, 2]] };
-        register_source_map("/x/a.ts", Some(Rc::new(map)), 0);
+        let transpiled = Transpiled {
+            code: String::new(),
+            format: crate::transpile::ModuleFormat::Esm,
+            free_globals: Default::default(),
+            map: Some(map),
+            requests: Default::default(),
+            cjs_exports: Default::default(),
+        };
+        register_source_map("/x/a.ts", Some(Arc::new(transpiled)), 0);
         register_source_map("/x/b.js", None, 10);
         let stack = "    at f (/x/a.ts:2:5)\n    at /x/b.js:1:15\n    at g (/x/c.js:1:1)";
         assert_eq!(remap_stack(stack), "    at f (/x/a.ts:5:7)\n    at /x/b.js:1:5\n    at g (/x/c.js:1:1)");

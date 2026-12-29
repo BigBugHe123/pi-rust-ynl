@@ -5,11 +5,13 @@
 use serde_json::Value;
 
 use super::convert::{GrammarInputs, REASONING_FIELDS};
-use super::reasoning_details::{append_reasoning_detail, is_reasoning_detail};
+use super::reasoning_details::{
+    ThinkingSignature, append_reasoning_detail, encode_thinking_signature, parse_reasoning_detail,
+};
 use super::tool_calls::ToolCalls;
 use crate::providers::common::SseHandler;
 use crate::sse::SseEvent;
-use crate::stream::{AssistantMessageEvent, EventSender, MessageBuilder};
+use crate::stream::{AssistantMessageEvent, EventSender, MessageBuilder, OpenBlock};
 use crate::types::{ContentBlock, Model, ModelCost, StopReason, Usage};
 
 pub(super) struct CompletionsStream {
@@ -24,6 +26,10 @@ pub(super) struct CompletionsStream {
     tools: ToolCalls,
     finish: Option<Result<StopReason, String>>,
     reasoning_details: Option<Vec<Value>>,
+    reasoning_field: Option<&'static str>,
+    /// Copilot sends one opaque value per reasoning segment; like its VS Code client, the latest
+    /// one is replayed with the concatenated reasoning text.
+    reasoning_opaque: Option<String>,
 }
 
 impl CompletionsStream {
@@ -40,6 +46,8 @@ impl CompletionsStream {
             tools: ToolCalls::new(grammar),
             finish: None,
             reasoning_details: None,
+            reasoning_field: None,
+            reasoning_opaque: None,
         }
     }
 }
@@ -58,30 +66,31 @@ impl SseHandler for CompletionsStream {
             return Ok(true);
         }
         if let Some(error) = chunk.get("error").filter(|error| !error.is_null()) {
-            self.apply_reasoning_details(builder);
+            self.apply_replay_data(builder);
             return Err(chunk_error_message(error));
         }
-        let message = builder.message_mut();
-        if let (None, Some(id)) = (&message.response_id, chunk.get("id").and_then(Value::as_str)) {
-            message.response_id = Some(id.to_string()).filter(|id| !id.is_empty());
+        if builder.message().response_id.is_none()
+            && let Some(id) = chunk.get("id").and_then(Value::as_str).filter(|id| !id.is_empty())
+        {
+            builder.message_mut().response_id = Some(id.to_string());
         }
         if let Some(routed) = chunk.get("model").and_then(Value::as_str)
             && !routed.is_empty()
             && routed != self.model_id
-            && message.response_model.is_none()
+            && builder.message().response_model.is_none()
         {
-            message.response_model = Some(routed.to_string());
+            builder.message_mut().response_model = Some(routed.to_string());
         }
         let chunk_usage = chunk.get("usage").filter(|usage| usage.is_object());
         if let Some(usage) = chunk_usage {
-            message.usage = parse_usage(usage, &self.cost, self.openrouter);
+            builder.set_usage(parse_usage(usage, &self.cost, self.openrouter));
         }
         let Some(choice) = chunk.get("choices").and_then(Value::as_array).and_then(|choices| choices.first()) else {
             return Ok(true);
         };
         // Some providers (for example Moonshot) report usage on the choice instead.
         if let (None, Some(usage)) = (chunk_usage, choice.get("usage").filter(|usage| usage.is_object())) {
-            builder.message_mut().usage = parse_usage(usage, &self.cost, self.openrouter);
+            builder.set_usage(parse_usage(usage, &self.cost, self.openrouter));
         }
         if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str).filter(|reason| !reason.is_empty()) {
             builder.message_mut().raw_stop_reason = Some(reason.to_string());
@@ -94,19 +103,25 @@ impl SseHandler for CompletionsStream {
         });
         if let Some((field, text)) = reasoning {
             let signature = if self.opencode_go && field == "reasoning" { "reasoning_content" } else { field };
+            self.reasoning_field = Some(signature);
             self.thinking_delta(builder, signature, text);
         }
-        let details = delta.get("reasoning_details").and_then(Value::as_array);
-        for detail in details.into_iter().flatten().filter(|detail| is_reasoning_detail(detail)) {
+        if let Some(opaque) = delta.get("reasoning_opaque").and_then(Value::as_str).filter(|opaque| !opaque.is_empty())
+        {
             self.ensure_thinking(builder, "");
-            append_reasoning_detail(self.reasoning_details.get_or_insert_default(), detail);
+            self.reasoning_opaque = Some(opaque.to_string());
+        }
+        let details = delta.get("reasoning_details").and_then(Value::as_array);
+        for detail in details.into_iter().flatten().filter_map(parse_reasoning_detail) {
+            self.ensure_thinking(builder, "");
+            append_reasoning_detail(self.reasoning_details.get_or_insert_default(), &detail);
         }
         if let Some(text) = delta.get("content").and_then(Value::as_str).filter(|text| !text.is_empty()) {
             self.text_delta(builder, text);
         }
         for call in delta.get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
             if let Err(error) = self.tools.delta(builder, &self.sender, call) {
-                self.apply_reasoning_details(builder);
+                self.apply_replay_data(builder);
                 return Err(error);
             }
         }
@@ -138,16 +153,12 @@ impl CompletionsStream {
                 self.text = Some(index);
                 self.push(AssistantMessageEvent::TextStart {
                     content_index: index,
-                    partial: builder.message().clone(),
+                    partial: builder.message().clone().into(),
                 });
                 index
             }
         };
-        if let ContentBlock::Text { text, .. } = &mut builder.message_mut().content[index] {
-            text.push_str(delta);
-        }
-        let partial = builder.message().clone();
-        self.push(AssistantMessageEvent::TextDelta { content_index: index, delta: delta.to_string(), partial });
+        builder.append_delta(OpenBlock::Text(index), delta);
     }
 
     /// The thinking block, created with `signature` when the response has none yet.
@@ -163,41 +174,49 @@ impl CompletionsStream {
         });
         let index = content.len() - 1;
         self.thinking = Some(index);
-        self.push(AssistantMessageEvent::ThinkingStart { content_index: index, partial: builder.message().clone() });
+        self.push(AssistantMessageEvent::ThinkingStart {
+            content_index: index,
+            partial: builder.message().clone().into(),
+        });
         index
     }
 
     fn thinking_delta(&mut self, builder: &mut MessageBuilder, signature: &str, delta: &str) {
         let index = self.ensure_thinking(builder, signature);
-        if let ContentBlock::Thinking { thinking, .. } = &mut builder.message_mut().content[index] {
-            thinking.push_str(delta);
-        }
-        let partial = builder.message().clone();
-        self.push(AssistantMessageEvent::ThinkingDelta { content_index: index, delta: delta.to_string(), partial });
+        builder.append_delta(OpenBlock::Thinking(index), delta);
     }
 
-    /// Store the streamed `reasoning_details` as the thinking signature for replay.
-    fn apply_reasoning_details(&mut self, builder: &mut MessageBuilder) {
-        let (Some(index), Some(details)) = (self.thinking, &self.reasoning_details) else { return };
-        let signature = Value::Array(details.clone()).to_string();
+    /// Store the streamed `reasoning_details` or `reasoning_opaque` as the thinking signature for
+    /// replay. Without either, the block keeps the reasoning field name it was created with.
+    fn apply_replay_data(&mut self, builder: &mut MessageBuilder) {
+        let Some(index) = self.thinking else { return };
+        let signature = match (&self.reasoning_details, &self.reasoning_opaque) {
+            (Some(details), _) => ThinkingSignature::Details(details.clone()),
+            (None, Some(opaque)) => ThinkingSignature::Opaque { field: self.reasoning_field, opaque: opaque.clone() },
+            (None, None) => return,
+        };
         if let ContentBlock::Thinking { thinking_signature, .. } = &mut builder.message_mut().content[index] {
-            *thinking_signature = Some(signature);
+            *thinking_signature = Some(encode_thinking_signature(&signature));
         }
     }
 
     /// Finalize every block in content order and emit its end event.
     fn finish_blocks(&mut self, builder: &mut MessageBuilder) -> Result<(), String> {
-        self.apply_reasoning_details(builder);
+        self.apply_replay_data(builder);
         for index in 0..builder.message().content.len() {
             let message = builder.message();
             let event = match &message.content[index] {
                 ContentBlock::Text { text, .. } if self.text == Some(index) => {
                     let content = text.clone();
-                    AssistantMessageEvent::TextEnd { content_index: index, content, partial: message.clone() }
+                    AssistantMessageEvent::TextEnd { content_index: index, content, partial: message.clone().into() }
                 }
                 ContentBlock::Thinking { thinking, .. } if self.thinking == Some(index) => {
                     let content = thinking.clone();
-                    AssistantMessageEvent::ThinkingEnd { content_index: index, content, partial: message.clone() }
+                    AssistantMessageEvent::ThinkingEnd {
+                        content_index: index,
+                        content,
+                        partial: message.clone().into(),
+                    }
                 }
                 ContentBlock::ToolCall(_) => {
                     self.tools.finish(builder, &self.sender, index)?;

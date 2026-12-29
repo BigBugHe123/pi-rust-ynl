@@ -28,6 +28,21 @@ async fn read_offset_and_limit_with_continuation_hint() {
 }
 
 #[tokio::test]
+async fn read_slices_preserve_newlines_empty_lines_and_utf8() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "π\r\n\n🦀\n").unwrap();
+    for (offset, limit, expected) in [
+        (1, 2, "π\r\n\n\n[2 more lines in file. Use offset=3 to continue.]"),
+        (2, 3, "\n🦀\n"),
+        (3, 0, "\n\n[2 more lines in file. Use offset=3 to continue.]"),
+        (4, 1, ""),
+    ] {
+        let args = json!({ "path": "a.txt", "offset": offset, "limit": limit });
+        assert_eq!(text(&run("read", dir.path(), args).await.unwrap()), expected);
+    }
+}
+
+#[tokio::test]
 async fn read_offset_beyond_end_is_error() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), "one\ntwo").unwrap();
@@ -78,11 +93,25 @@ async fn read_image_returns_image_block() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("shot.dat"), tiny_png()).unwrap();
     let result = run("read", dir.path(), json!({ "path": "shot.dat" })).await.unwrap();
-    assert_eq!(text(&result), "Read image file [image/png]");
+    assert_eq!(text(&result), "Read image file shot.dat [image/png]");
     let ContentBlock::Image { data, mime_type } = &result.content[1] else { panic!("expected image") };
     assert_eq!(mime_type, "image/png");
     use base64::Engine;
     assert_eq!(base64::engine::general_purpose::STANDARD.decode(data).unwrap(), tiny_png());
+}
+
+#[tokio::test]
+async fn read_image_names_the_file_as_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let absolute = dir.path().join("shot.png");
+    std::fs::write(&absolute, tiny_png()).unwrap();
+    let absolute = absolute.to_str().unwrap();
+    let result = run("read", dir.path(), json!({ "path": absolute })).await.unwrap();
+    assert_eq!(text(&result), format!("Read image file {absolute} [image/png]"));
+
+    std::fs::write(dir.path().join("Screenshot at 9.41.00\u{202F}AM.png"), tiny_png()).unwrap();
+    let result = run("read", dir.path(), json!({ "path": "Screenshot at 9.41.00 AM.png" })).await.unwrap();
+    assert_eq!(text(&result), "Read image file Screenshot at 9.41.00\u{202F}AM.png [image/png]");
 }
 
 #[test]

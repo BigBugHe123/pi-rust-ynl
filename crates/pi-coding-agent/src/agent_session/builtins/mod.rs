@@ -12,7 +12,7 @@ mod tool_search;
 
 use std::sync::Arc;
 
-use pi_agent::SharedTool;
+use pi_agent::{PendingNamespace, SharedTool};
 use pi_mcp::McpManager;
 use pi_mcp::runtime::McpSignInPrompt;
 use serde_json::Value;
@@ -110,6 +110,21 @@ impl AgentSession {
         }
     }
 
+    /// Namespaces whose tools are still coming (upstream `pi.getPendingNamespaces()`): the MCP servers that are
+    /// connecting without tools registered, then the namespaces extensions declared with
+    /// `pi.registerPendingNamespace()`. A later declaration of a name replaces an earlier one.
+    pub fn pending_namespaces(&self) -> Vec<PendingNamespace> {
+        let mut pending = self.mcp_manager().map(|manager| manager.pending_namespaces()).unwrap_or_default();
+        let declared = self.extension_runner().map(|runner| runner.pending_namespaces.list()).unwrap_or_default();
+        for entry in declared {
+            match pending.iter_mut().find(|known| known.namespace.name == entry.namespace.name) {
+                Some(known) => *known = entry,
+                None => pending.push(entry),
+            }
+        }
+        pending
+    }
+
     /// Append a custom entry to the session (upstream `pi.appendEntry`), for extension state.
     pub fn append_custom_entry(&self, custom_type: &str, data: Option<Value>) {
         let appended = self.session_manager().append_custom_entry(custom_type, data);
@@ -120,6 +135,23 @@ impl AgentSession {
                     self.emit(&AgentSessionEvent::EntryAppended { entry });
                 }
             }
+            Err(error) => eprintln!("Warning: could not save session: {error:#}"),
+        }
+    }
+
+    /// Record usage that the session's messages do not carry (upstream `pi.appendUsage`), such as a
+    /// subagent's. `record` holds `kind`, `provider`, `model`, `usage` (stored as given), and `note`.
+    pub(crate) fn append_extension_usage(&self, record: &Value) {
+        let field = |key: &str| record[key].as_str().unwrap_or_default().to_string();
+        let appended = self.session_manager().append_usage_json(
+            &field("kind"),
+            &field("provider"),
+            &field("model"),
+            record.get("usage").cloned(),
+            record["note"].as_str(),
+        );
+        match appended {
+            Ok(id) => self.emit_entry(&id),
             Err(error) => eprintln!("Warning: could not save session: {error:#}"),
         }
     }

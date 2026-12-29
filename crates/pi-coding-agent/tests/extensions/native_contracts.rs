@@ -24,6 +24,35 @@ fn tool_names(h: &Harness) -> (Vec<String>, Vec<String>) {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn native_membership_returns_only_exact_ids_across_branches() {
+    let (h, _ui) = native(Vec::new()).await;
+    let custom_type = "membership-fixture";
+    let saved = "saved";
+    let absent = "absent";
+    {
+        let mut session = h.session.session_manager();
+        let large = pi_ai::UserContent::Text("unrelated".repeat(128 * 1024));
+        let root = session.append_custom_message_entry("other", large, None, Some(json!({"id": absent}))).unwrap();
+        for _ in 0..2 {
+            session
+                .append_custom_message_entry(
+                    custom_type,
+                    pi_ai::UserContent::Text("receipt".into()),
+                    None,
+                    Some(json!({"id": saved})),
+                )
+                .unwrap();
+        }
+        session.branch(&root).unwrap();
+        session.append_custom_entry(custom_type, Some(json!({"id": absent}))).unwrap();
+    }
+    let params = json!({"customType": custom_type, "ids": [saved, absent, saved, "Saved"]});
+    h.session.prompt(&format!("/native-message-ids {params}"), Vec::new()).await.unwrap();
+    let receipt = entry_data(&h, "native-message-ids").unwrap();
+    assert_eq!(receipt, json!({"advertised": true, "found": [saved], "empty": [], "invalid": true}));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn prepare_arguments_run_before_validation() {
     let (h, _ui) =
         native(vec![FauxResponse::tool_call("c1", "native_draw", json!({"text": 5})), FauxResponse::text("done")])
@@ -308,10 +337,12 @@ async fn tool_renderers_draw_tools_without_renderers_and_animate_spinner_tokens(
         "theme_changed",
         "ui.working",
         "ui.chatStyle",
+        "ui.promptRail",
         "contextEntries",
         "toolResultExpander",
         "providerAuth",
         "compactionInstructions",
+        "cli",
     ];
     for feature in expected {
         assert!(features.as_array().unwrap().contains(&json!(feature)), "{features}");
@@ -335,7 +366,7 @@ async fn theme_working_indicator_and_later_tool_renderers_reach_the_host() {
         r#"working message: Some("Thinking (3s)")"#,
         r#"working indicator: Some((Some(["a", "b"]), Some(90)))"#,
         r#"hidden thinking label: Some("Thought")"#,
-        r#"chat style: ChatStyle { user_prefix: Some("› "), assistant_prefix: None, collapse_thinking: true, rounded_editor: false, editor_border_color: Some(Token(BorderAccent)), prompt_layout: Some(Caret) }"#,
+        r#"chat style: ChatStyle { user_prefix: Some("› "), user_message_style: Some(Framed), assistant_prefix: None, collapse_thinking: true, rounded_editor: false, editor_border_color: Some(Token(BorderAccent)), prompt_layout: Some(Caret), prompt_metadata: None }"#,
         "working indicator: None",
         "working message: None",
     ];

@@ -7,12 +7,32 @@ use crate::env::{ExecutionError, ExecutionErrorCode};
 #[cfg(windows)]
 pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// A shell program, the arguments before the command, and whether the command goes on standard input.
+/// How a string command reaches the shell.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommandTransport {
+    /// As the last argument.
+    Argv,
+    /// On standard input (legacy WSL `bash.exe`).
+    Stdin,
+    /// In the environment variable [`SHELL_COMMAND_ENV_VAR`] (bash on Windows).
+    Env,
+}
+
+/// The environment variable that carries the command under [`CommandTransport::Env`].
+pub(crate) const SHELL_COMMAND_ENV_VAR: &str = "PI_BASH_COMMAND";
+
+/// Bash builds for Windows (Git Bash, MSYS2, Cygwin) cut quoted arguments after about 8 KB and split unquoted
+/// ones at newlines (upstream #12340), so `bash -c <command>` can run only part of a command. An environment
+/// variable arrives whole. The runner unsets it before the command runs, on the command's first line so that line
+/// numbers match `bash -c`, and fails for callers that append the command to the arguments instead.
+const WINDOWS_ENV_COMMAND_RUNNER: &str = r#": "${PI_BASH_COMMAND?pi: the command was not passed in PI_BASH_COMMAND}"; eval -- "unset PI_BASH_COMMAND; $PI_BASH_COMMAND""#;
+
+/// A shell program, the arguments before the command, and how the command reaches it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ShellConfig {
     pub shell: String,
     pub args: Vec<String>,
-    pub command_from_stdin: bool,
+    pub transport: CommandTransport,
 }
 
 /// Node's `path.win32.normalize` for drive and rooted paths: `/` becomes `\`, empty and `.`
@@ -67,12 +87,26 @@ fn is_legacy_wsl_bash_path(path: &str, system_root: Option<&str>) -> bool {
     )
 }
 
+/// `bash.exe` or `bash`. Launchers under `WindowsApps` start WSL, which does not receive Windows environment variables.
+fn is_windows_bash_path(path: &str) -> bool {
+    let normalized = win32_normalize(path).to_lowercase();
+    let mut segments = normalized.split('\\').rev();
+    matches!(segments.next(), Some("bash.exe" | "bash")) && !segments.any(|segment| segment == "windowsapps")
+}
+
 fn bash_shell_config(shell: String) -> ShellConfig {
-    if is_legacy_wsl_bash_path(&shell, std::env::var("SystemRoot").ok().as_deref()) {
-        ShellConfig { shell, args: vec!["-s".into()], command_from_stdin: true }
+    bash_shell_config_on(shell, cfg!(windows))
+}
+
+fn bash_shell_config_on(shell: String, windows: bool) -> ShellConfig {
+    let (args, transport) = if is_legacy_wsl_bash_path(&shell, std::env::var("SystemRoot").ok().as_deref()) {
+        (vec!["-s".into()], CommandTransport::Stdin)
+    } else if windows && is_windows_bash_path(&shell) {
+        (vec!["-c".into(), WINDOWS_ENV_COMMAND_RUNNER.into()], CommandTransport::Env)
     } else {
-        ShellConfig { shell, args: vec!["-c".into()], command_from_stdin: false }
-    }
+        (vec!["-c".into()], CommandTransport::Argv)
+    };
+    ShellConfig { shell, args, transport }
 }
 
 /// The first `name` on `PATH` (upstream runs `which bash` or `where bash.exe`).
@@ -84,8 +118,60 @@ fn find_on_path(name: &str) -> Option<String> {
         .map(|path| path.to_string_lossy().into_owned())
 }
 
-/// The shell for string commands: `custom` when given, else Git Bash or `bash.exe` on `PATH` on Windows, and
-/// `/bin/bash`, `bash` on `PATH`, or `sh` elsewhere.
+/// Git for Windows reports its POSIX shell as `<root>\usr\bin\sh.exe`.
+const GIT_FOR_WINDOWS_SHELL_SUFFIX: &str = "\\usr\\bin\\sh.exe";
+
+/// `<root>\bin\bash.exe` for a `git var GIT_SHELL_PATH` of `<root>\usr\bin\sh.exe`. That launcher sets up
+/// `MSYSTEM` and `PATH` for `usr\bin\bash.exe`.
+fn git_bash_of_git_shell(git_shell: &str) -> Option<String> {
+    let git_shell = win32_normalize(git_shell);
+    let root_len = git_shell.len().checked_sub(GIT_FOR_WINDOWS_SHELL_SUFFIX.len())?;
+    if !git_shell.as_bytes()[root_len..].eq_ignore_ascii_case(GIT_FOR_WINDOWS_SHELL_SUFFIX.as_bytes()) {
+        return None;
+    }
+    Some(win32_normalize(&format!("{}\\bin\\bash.exe", &git_shell[..root_len])))
+}
+
+/// Git Bash of the Git for Windows installation whose `git.exe` is on `PATH`, wherever it is installed
+/// (`git var GIT_SHELL_PATH`, Git 2.47+).
+fn find_git_bash_of_git_on_path() -> Option<String> {
+    let git = find_on_path("git.exe")?;
+    let mut command = std::process::Command::new(git);
+    command
+        .args(["var", "GIT_SHELL_PATH"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = command.spawn().ok()?;
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < std::time::Duration::from_secs(5) => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let mut stdout = String::new();
+    std::io::Read::read_to_string(&mut child.stdout.take()?, &mut stdout).ok()?;
+    if !status.success() {
+        return None;
+    }
+    git_bash_of_git_shell(stdout.trim()).filter(|bash| Path::new(bash).exists())
+}
+
+/// The shell for string commands: `custom` when given, else Git Bash under Program Files, Git Bash of `git.exe`
+/// on `PATH`, or `bash.exe` on `PATH` on Windows, and `/bin/bash`, `bash` on `PATH`, or `sh` elsewhere.
 pub(crate) fn shell_config(custom: Option<&str>) -> Result<ShellConfig, ExecutionError> {
     if let Some(custom) = custom.filter(|custom| !custom.is_empty()) {
         if Path::new(custom).exists() {
@@ -106,12 +192,16 @@ pub(crate) fn shell_config(custom: Option<&str>) -> Result<ShellConfig, Executio
         if let Some(found) = candidates.iter().find(|candidate| Path::new(candidate).exists()) {
             return Ok(bash_shell_config(found.clone()));
         }
+        // Before the generic lookup, which usually finds the WSL launcher in System32 first.
+        if let Some(found) = find_git_bash_of_git_on_path() {
+            return Ok(bash_shell_config(found));
+        }
         if let Some(found) = find_on_path("bash.exe") {
             return Ok(bash_shell_config(found));
         }
         let searched: Vec<String> = candidates.iter().map(|path| format!("  {path}")).collect();
         let message = format!(
-            "No bash shell found. Options:\n  1. Install Git for Windows: https://git-scm.com/download/win\n  2. Add your bash to PATH (Cygwin, MSYS2, etc.)\n  3. Configure an explicit shellPath\n\nSearched Git Bash in:\n{}",
+            "No bash shell found. Options:\n  1. Install Git for Windows: https://git-scm.com/download/win\n  2. Add your bash to PATH (Cygwin, MSYS2, etc.)\n  3. Configure an explicit shellPath\n\nSearched Git Bash in:\n{}\n  the Git for Windows installation of git.exe on PATH",
             searched.join("\n")
         );
         return Err(ExecutionError::new(ExecutionErrorCode::ShellUnavailable, message));
@@ -122,7 +212,7 @@ pub(crate) fn shell_config(custom: Option<&str>) -> Result<ShellConfig, Executio
     if let Some(found) = find_on_path("bash") {
         return Ok(bash_shell_config(found));
     }
-    Ok(ShellConfig { shell: "sh".into(), args: vec!["-c".into()], command_from_stdin: false })
+    Ok(ShellConfig { shell: "sh".into(), args: vec!["-c".into()], transport: CommandTransport::Argv })
 }
 
 /// Make `command` start in a new session without a controlling terminal, as Node's `detached` does,
@@ -197,6 +287,43 @@ mod tests {
         ];
         for (path, root, expected) in cases {
             assert_eq!(is_legacy_wsl_bash_path(path, root), expected, "{path} with SystemRoot={root:?}");
+        }
+    }
+
+    // Upstream #12340: bash on Windows cuts long arguments and splits them at newlines.
+    #[test]
+    fn windows_bash_gets_the_command_in_an_environment_variable() {
+        let config = |path: &str, windows| bash_shell_config_on(path.into(), windows);
+        for path in ["C:\\Program Files\\Git\\bin\\bash.exe", "C:/msys64/usr/bin/BASH.EXE", "D:\\cygwin64\\bin\\bash"] {
+            let found = config(path, true);
+            assert_eq!((found.args.len(), found.transport), (2, CommandTransport::Env), "{path}");
+            assert_eq!(config(path, false).transport, CommandTransport::Argv, "{path}");
+        }
+        for path in [
+            "C:\\Users\\me\\AppData\\Local\\Microsoft\\WindowsApps\\bash.exe",
+            "C:\\Users\\me\\AppData\\Local\\Microsoft\\WindowsApps\\Canonical.Ubuntu\\bash.exe",
+            "C:\\Program Files\\Git\\usr\\bin\\dash.exe",
+        ] {
+            let found = config(path, true);
+            assert_eq!(
+                (found.args.as_slice(), found.transport),
+                (["-c".into()].as_slice(), CommandTransport::Argv),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn git_bash_is_the_launcher_of_the_reported_git_for_windows_root() {
+        let cases = [
+            ("C:/Portable/PortableGit/usr/bin/sh.exe", Some("C:\\Portable\\PortableGit\\bin\\bash.exe")),
+            ("G:\\Programmi Aggiuntivi\\Git\\USR\\BIN\\SH.EXE", Some("G:\\Programmi Aggiuntivi\\Git\\bin\\bash.exe")),
+            ("D:/Tools/sh.exe", None),
+            ("sh.exe", None),
+            ("", None),
+        ];
+        for (git_shell, expected) in cases {
+            assert_eq!(git_bash_of_git_shell(git_shell).as_deref(), expected, "{git_shell}");
         }
     }
 

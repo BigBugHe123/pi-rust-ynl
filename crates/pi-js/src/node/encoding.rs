@@ -29,7 +29,7 @@ pub(crate) fn decode(bytes: &[u8], encoding: &str) -> Result<String, JsError> {
         "latin1" => bytes.iter().map(|byte| *byte as char).collect(),
         "ascii" => bytes.iter().map(|byte| (byte & 0x7f) as char).collect(),
         "utf16le" => {
-            let units: Vec<u16> = bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+            let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|pair| u16::from_le_bytes(*pair)).collect();
             String::from_utf16_lossy(&units)
         }
         "base64" => STANDARD.encode(bytes),
@@ -84,7 +84,7 @@ fn decode_base64(text: &str) -> Vec<u8> {
 fn decode_hex(text: &str) -> Vec<u8> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let digits = std::str::from_utf8(pair).ok().and_then(|digits| u8::from_str_radix(digits, 16).ok());
         match digits {
             Some(byte) => out.push(byte),
@@ -204,9 +204,8 @@ pub(crate) fn natives<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
         })
     })?;
     set_fn(&object, "pathToFileUrl", |ctx: Ctx<'js>, path: String| {
-        let absolute = crate::resolve::normalize(
-            &std::path::Path::new(&crate::runtime::state::state().cwd.borrow().clone()).join(&path),
-        );
+        let absolute =
+            crate::resolve::normalize(&std::path::Path::new(&crate::runtime::state::state().cwd().clone()).join(&path));
         let mut url = Url::from_file_path(&absolute).map_err(|_| throw(&ctx, &JsError::type_error("Invalid path")))?;
         if (path.ends_with('/') || path.ends_with(std::path::MAIN_SEPARATOR)) && !url.path().ends_with('/') {
             url.set_path(&format!("{}/", url.path()));

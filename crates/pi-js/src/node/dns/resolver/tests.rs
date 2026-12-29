@@ -66,21 +66,35 @@ async fn udp_server(handler: Handler) -> (SocketAddr, Arc<AtomicUsize>) {
     serve_udp(UdpSocket::bind("127.0.0.1:0").await.unwrap(), handler)
 }
 
-/// [`udp_server`] plus a TCP listener on the same port. A free UDP port can be taken for TCP,
-/// so this tries new ports until both bind, like `bindPair` in `dns_server.cjs`.
+/// [`udp_server`] plus a TCP listener on the same port. On Windows a free port of one protocol
+/// can sit in a range the other reserves (Hyper-V), and TCP hands out ports in sequence, so a
+/// run of them can share one range. Attempts alternate which protocol picks the port. Like
+/// `bindPair` in `dns_server.cjs`.
 async fn udp_and_tcp_server(handler: Handler) -> (SocketAddr, Arc<AtomicUsize>, TcpListener) {
-    let mut attempt = 0;
-    loop {
-        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        match TcpListener::bind(socket.local_addr().unwrap()).await {
-            Ok(listener) => {
+    let mut last = None;
+    for attempt in 0..40 {
+        let pair = if attempt % 2 == 0 { tcp_first().await } else { udp_first().await };
+        match pair {
+            Ok((listener, socket)) => {
                 let (address, hits) = serve_udp(socket, handler);
                 return (address, hits, listener);
             }
-            Err(error) if attempt == 20 => panic!("no port free for both UDP and TCP: {error}"),
-            Err(_) => attempt += 1,
+            Err(error) => last = Some(error),
         }
     }
+    panic!("no port free for both UDP and TCP: {last:?}");
+}
+
+async fn tcp_first() -> std::io::Result<(TcpListener, UdpSocket)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let socket = UdpSocket::bind(listener.local_addr()?).await?;
+    Ok((listener, socket))
+}
+
+async fn udp_first() -> std::io::Result<(TcpListener, UdpSocket)> {
+    let socket = UdpSocket::bind("127.0.0.1:0").await?;
+    let listener = TcpListener::bind(socket.local_addr()?).await?;
+    Ok((listener, socket))
 }
 
 fn serve_udp(socket: UdpSocket, handler: Handler) -> (SocketAddr, Arc<AtomicUsize>) {
@@ -178,12 +192,11 @@ async fn malformed_reply_moves_to_the_next_server_at_once() {
 }
 
 #[tokio::test]
-async fn unrelated_udp_noise_before_the_answer_does_not_demote_the_server() {
+async fn replies_for_other_queries_before_the_answer_do_not_demote_the_server() {
     let handler: Handler = Arc::new(|query| {
-        let other = [query[0] ^ 0xFF, query[1]];
-        let mut header = other.to_vec();
-        header.extend_from_slice(&[0x81, 0x80, 0, 1, 0, 0]);
-        vec![vec![query[0]], other.to_vec(), header, reply(query, 0, false, Some(Answer::A([1, 2, 3, 4])))]
+        let mut other = reply(query, 0, false, Some(Answer::A([5, 5, 5, 5])));
+        other[0] ^= 0xFF;
+        vec![other, reply(query, 0, false, Some(Answer::A([1, 2, 3, 4])))]
     });
     let (noisy, _) = udp_server(handler).await;
     let (other, asked) =

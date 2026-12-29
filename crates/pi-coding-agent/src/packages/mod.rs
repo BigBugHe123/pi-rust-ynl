@@ -4,6 +4,7 @@
 
 mod archive;
 mod cli;
+pub mod cli_commands;
 mod cli_marketplace;
 mod cli_parse;
 mod cli_support;
@@ -28,6 +29,7 @@ mod marketplace_tests;
 #[cfg(test)]
 mod marketplace_update_tests;
 pub mod moved_features;
+pub(crate) mod native_ports;
 mod npm;
 mod paths;
 mod resolve;

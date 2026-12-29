@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use pi_ai::{ContentBlock, Message, StopReason};
 use serde_json::Value;
@@ -82,12 +83,11 @@ impl InteractiveMode {
                 }
             }
             UiEvent::AgentEnd => {
-                self.refresh_acp_commands();
+                self.refresh_acp_session();
                 self.set_terminal_progress(false);
                 self.clear_status_indicator(Some(StatusKind::Working));
                 let streaming = {
                     let mut state = self.state.borrow_mut();
-                    state.streaming_message = None;
                     state.pending_tools.clear();
                     state.streaming_component.take()
                 };
@@ -98,6 +98,7 @@ impl InteractiveMode {
             }
             UiEvent::AgentSettled { .. } => {
                 self.update_prompt_layout(false);
+                self.flush_pending_bash_components();
                 self.notify_run_finished();
                 self.check_shutdown_requested();
             }
@@ -187,9 +188,8 @@ impl InteractiveMode {
                 );
                 self.add_message_to_chat(&message, false);
             }
-            crate::session::entry::EntryData::Usage(_) => {
-                let items = Self::render_items_of(std::slice::from_ref(&entry));
-                self.render_session_items(items, false, false);
+            crate::session::entry::EntryData::Usage(usage) if usage.kind == "cache_warm" => {
+                self.add_cache_warming_usage(usage);
             }
             crate::session::entry::EntryData::Compaction(_) => self.on_compaction_entry(&entry),
             crate::session::entry::EntryData::Custom { .. } => {
@@ -253,19 +253,18 @@ impl InteractiveMode {
                 let mut component = AssistantMessageComponent::new(None, hide, &label, self.render_options());
                 component.update_content(assistant, true);
                 let component = Rc::new(RefCell::new(component));
-                self.add_to_chat(component.clone());
+                self.add_message_row(component.clone());
                 let mut state = self.state.borrow_mut();
                 state.streaming_component = Some(component);
-                state.streaming_message = Some(assistant.clone());
             }
             Message::System(_) | Message::ToolResult(_) => {}
         }
     }
 
-    fn on_message_update(&self, message: Message) {
-        let Message::Assistant(assistant) = message else { return };
+    fn on_message_update(&self, message: Arc<Message>) {
+        let Message::Assistant(assistant) = message.as_ref() else { return };
         let Some(streaming) = self.state.borrow().streaming_component.clone() else { return };
-        streaming.borrow_mut().update_content(&assistant, true);
+        streaming.borrow_mut().update_content(assistant, true);
         for block in &assistant.content {
             let ContentBlock::ToolCall(call) = block else { continue };
             let arguments = Value::Object(call.arguments.clone());
@@ -277,7 +276,6 @@ impl InteractiveMode {
                 }
             }
         }
-        self.state.borrow_mut().streaming_message = Some(assistant);
     }
 
     fn on_message_end(&self, message: Message) {
@@ -307,7 +305,6 @@ impl InteractiveMode {
         }
         let mut state = self.state.borrow_mut();
         state.streaming_component = None;
-        state.streaming_message = None;
     }
 
     fn on_compaction_end(
@@ -356,7 +353,7 @@ impl InteractiveMode {
     }
 
     fn maybe_show_thinking_drop_notice(&self, message: &pi_ai::AssistantMessage) {
-        if !self.settings().show_cache_miss_notices() {
+        if !self.settings().notices().shown(crate::settings::schema::Notice::ReasoningDrops) {
             return;
         }
         let dropped = count_dropped_thinking_blocks(message);

@@ -194,7 +194,8 @@ async fn request_body_converts_history_tools_and_reasoning() {
     let (_, message) = collect(OpenAIResponses.stream(&model, &context, options)).await;
     assert_eq!(message.stop_reason, StopReason::Stop);
     let request = server.request().await;
-    assert_eq!(request.headers["session_id"], "s1");
+    assert_eq!(request.headers["session-id"], "s1");
+    assert!(!request.headers.contains_key("session_id"));
     let body = request.body;
     assert_eq!((body["store"].as_bool(), body["max_output_tokens"].as_u64()), (Some(false), Some(4096)));
     assert_eq!(body["prompt_cache_key"], "s1");
@@ -207,7 +208,7 @@ async fn request_body_converts_history_tools_and_reasoning() {
     assert_eq!((input[3]["type"].as_str(), input[3]["id"].as_str()), (Some("message"), Some("msg_0")));
     assert_eq!(
         input[4],
-        json!({"type": "function_call", "call_id": "call_1", "name": "read", "id": "fc_1", "arguments": "{\"path\":\"a\"}"})
+        json!({"type": "function_call", "call_id": "call_1", "name": "read", "status": "completed", "id": "fc_1", "arguments": "{\"path\":\"a\"}"})
     );
     assert_eq!(input[5], json!({"type": "function_call_output", "call_id": "call_1", "output": "contents"}));
     assert_eq!(

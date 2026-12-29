@@ -1,17 +1,19 @@
 //! Per-request credentials and provider settings. Every model request resolves auth through the
 //! model runtime at send time, so OAuth tokens refresh and `!command` keys run when needed.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
 
+#[cfg(test)]
 use futures::StreamExt;
 use pi_agent::StreamFn;
 use pi_ai::auth::{AuthOverrides, Credential, ModelAuth, ProviderEnv};
 use pi_ai::http::{HttpSettings, configure_http};
 use pi_ai::identity::opencode_session_header;
 use pi_ai::{
-    ClientIdentity, Model, StopReason, StreamOptions, ThinkingBudgets, ThinkingLevel, UPSTREAM_PI_VERSION,
-    UserAgentMode, detailed_user_agent, error_stream, event_channel, pi_attribution, pi_rust_attribution,
+    AssistantMessageEventStream, ClientIdentity, Model, StopReason, StreamOptions, ThinkingBudgets, ThinkingLevel,
+    UPSTREAM_PI_VERSION, UserAgentMode, detailed_user_agent, error_stream, event_channel, pi_attribution,
+    pi_rust_attribution,
 };
 
 use super::model_runtime::ModelRuntime;
@@ -29,6 +31,17 @@ pub struct RequestAuth {
     pub model: Model,
     pub auth: ModelAuth,
     pub env: Option<ProviderEnv>,
+}
+
+/// The login of a session's latest request for each model provider: the account that a
+/// `before_provider_auth` handler named, such as `anthropic-2`, else the provider itself.
+pub type RequestLogins = Arc<Mutex<HashMap<String, String>>>;
+
+impl super::AgentSession {
+    /// The login of the latest request for `provider` whose auth resolved (pi-rust).
+    pub fn request_login(&self, provider: &str) -> Option<String> {
+        super::lock(&self.request_logins).get(provider).cloned()
+    }
 }
 
 /// Resolve request auth for `model`, failing with upstream messages when nothing usable is set.
@@ -176,54 +189,53 @@ async fn route_direct(
 
 /// Wrap `inner` (or `pi_ai::stream`) so each request carries resolved auth and settings.
 /// Virtual models are routed first, as requests outside the agent loop.
-/// `hooks` adds the extension provider request hooks.
+/// `hooks` adds the extension provider request hooks, and `logins` records the login of each request.
 pub fn auth_stream_fn(
     runtime: Arc<ModelRuntime>,
     settings: Arc<SettingsManager>,
     inner: Option<StreamFn>,
     hooks: super::RequestHooksSlot,
+    logins: RequestLogins,
 ) -> StreamFn {
     Arc::new(move |model: &Model, context: &pi_ai::Context, mut options: StreamOptions| {
-        let (sender, stream) = event_channel();
-        let (runtime, settings, inner, hooks) = (runtime.clone(), settings.clone(), inner.clone(), hooks.clone());
+        let (runtime, settings, inner) = (runtime.clone(), settings.clone(), inner.clone());
+        let (hooks, logins) = (hooks.clone(), logins.clone());
         let (mut model, context) = (model.clone(), context.clone());
-        tokio::spawn(async move {
+        AssistantMessageEventStream::spawn_setup(async move {
             if is_virtual_model(&model) {
                 match route_direct(&runtime, &model, &context, &mut options).await {
                     Ok(routed) => model = routed,
-                    Err(message) => {
-                        let mut upstream = error_stream(&model, StopReason::Error, message);
-                        while let Some(event) = upstream.next().await {
-                            sender.push(event);
-                        }
-                        return;
-                    }
+                    Err(message) => return error_stream(&model, StopReason::Error, message),
                 }
             }
-            let mut observers = None;
             let account = super::extension_hooks::request_account(&hooks, &model).await;
-            let mut upstream = match request_auth_as(&runtime, &model, account.as_deref()).await {
-                Ok(request) => {
-                    apply_request_settings(&mut options, &request, &settings);
-                    super::extension_hooks::apply_header_hooks(&hooks, &mut options).await;
-                    observers = super::extension_hooks::install_request_observers(&hooks, &mut options);
-                    // A native provider streams each of its models itself (upstream `Provider.streamSimple`).
-                    match (runtime.native_provider(&request.model.provider), &inner) {
-                        (Some(native), _) => native.stream(&request.model, &context, options),
-                        (None, Some(stream_fn)) => stream_fn(&request.model, &context, options),
-                        (None, None) => pi_ai::stream(&request.model, &context, options),
-                    }
-                }
-                Err(message) => error_stream(&model, StopReason::Error, message),
+            let request = match request_auth_as(&runtime, &model, account.as_deref()).await {
+                Ok(request) => request,
+                Err(message) => return error_stream(&model, StopReason::Error, message),
             };
-            while let Some(event) = upstream.next().await {
-                if let Some(observers) = &observers {
-                    observers.settled().await;
-                }
-                sender.push(event);
+            let login = account.unwrap_or_else(|| model.provider.clone());
+            super::lock(&logins).insert(model.provider.clone(), login);
+            apply_request_settings(&mut options, &request, &settings);
+            // Native providers and custom stream functions skip pi-ai's dispatch, which does this.
+            if let Some(level) = options.reasoning.filter(|level| level.is_mode()) {
+                options.reasoning = Some(pi_ai::simple_options::request_thinking_level(&request.model, level));
             }
-        });
-        stream
+            super::extension_hooks::apply_header_hooks(&hooks, &mut options).await;
+            let observers = super::extension_hooks::install_request_observers(&hooks, &mut options);
+            // A native provider streams each of its models itself (upstream `Provider.streamSimple`).
+            let upstream = match (runtime.native_provider(&request.model.provider), &inner) {
+                (Some(native), _) => native.stream(&request.model, &context, options),
+                (None, Some(stream_fn)) => stream_fn(&request.model, &context, options),
+                (None, None) => pi_ai::stream(&request.model, &context, options),
+            };
+            let Some(observers) = observers else { return upstream };
+            // Keep draining for observers even when the agent drops the stream.
+            let (sender, stream) = event_channel();
+            tokio::spawn(async move {
+                upstream.forward_after(sender, || observers.settled()).await;
+            });
+            stream
+        })
     })
 }
 
@@ -245,6 +257,80 @@ pub fn apply_http_proxy_env(proxy: Option<&str>) {
         if pi_ai::env::process_env_value(name).is_none() {
             pi_ai::env::set_child_process_env(name, proxy);
         }
+    }
+}
+
+#[cfg(test)]
+mod stream_tests {
+    use std::time::Duration;
+
+    use pi_ai::auth::InMemoryCredentialStore;
+    use pi_ai::providers::faux::{FauxProvider, FauxResponse};
+    use pi_ai::{ApiProvider, AssistantMessageEvent, Context};
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::agent_session::model_runtime::ModelRuntimeOptions;
+
+    async fn with_faux_key(inner: StreamFn) -> StreamFn {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = ModelRuntime::create(ModelRuntimeOptions {
+            models_path: dir.path().join("models.json"),
+            credentials: Arc::new(InMemoryCredentialStore::default()),
+            oauth: None,
+            credential_env: Arc::new(|_: &str| None),
+        })
+        .await;
+        runtime.set_runtime_api_key("faux", "test-key");
+        let settings = SettingsManager::in_memory(serde_json::json!({}));
+        auth_stream_fn(Arc::new(runtime), Arc::new(settings), Some(inner), Default::default(), Default::default())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn starts_before_poll_and_honors_explicit_cancellation() {
+        let provider = FauxProvider::new([FauxResponse::Hang]);
+        let (started, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let stream = with_faux_key(Arc::new(move |model, context, options| {
+            started.send(options.api_key.clone()).unwrap();
+            provider.stream(model, context, options)
+        }))
+        .await;
+        let options = StreamOptions::default();
+        let cancel = options.cancel.clone();
+        let response = stream(&FauxProvider::model(), &Context::default(), options);
+        let key = timeout(Duration::from_secs(1), requests.recv()).await.unwrap().unwrap();
+        assert_eq!(key.as_deref(), Some("test-key"));
+        cancel.cancel();
+        let events: Vec<_> = timeout(Duration::from_secs(1), response.collect()).await.unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [AssistantMessageEvent::Start { .. }, AssistantMessageEvent::Error { reason: StopReason::Aborted, .. }]
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_an_unpolled_stream_does_not_cancel_setup() {
+        let started = Arc::new(tokio::sync::Notify::new());
+        let signal = started.clone();
+        let stream = with_faux_key(Arc::new(move |model, _, _| {
+            signal.notify_one();
+            error_stream(model, StopReason::Error, "unused")
+        }))
+        .await;
+        drop(stream(&FauxProvider::model(), &Context::default(), StreamOptions::default()));
+        timeout(Duration::from_secs(1), started.notified()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_auth_yields_only_a_terminal_error() {
+        let stream = with_faux_key(Arc::new(|_, _, _| panic!("provider should not be called"))).await;
+        let model = Model { provider: "unconfigured".into(), ..FauxProvider::model() };
+        let mut response = stream(&model, &Context::default(), StreamOptions::default());
+        let Some(AssistantMessageEvent::Error { reason: StopReason::Error, error }) = response.next().await else {
+            panic!("expected auth failure");
+        };
+        assert_eq!(error.error_message, Some(format_no_api_key_found_message(&model.provider)));
+        assert!(response.next().await.is_none());
     }
 }
 

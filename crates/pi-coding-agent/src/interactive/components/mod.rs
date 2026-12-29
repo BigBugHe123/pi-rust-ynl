@@ -7,12 +7,15 @@ pub mod custom_editor;
 pub mod diff;
 pub mod expanded_result;
 pub mod footer;
+pub(super) mod fullscreen_chat;
 pub mod messages;
 pub mod pi_logo;
+pub(super) mod slot_panel;
 pub mod status_indicator;
 pub mod summaries;
 pub mod themed_text;
 pub mod tool_execution;
+mod user_frame;
 pub mod visual_truncate;
 
 use pi_tui::ComponentRef;

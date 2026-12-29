@@ -178,7 +178,7 @@ pub(super) fn format_output(
     if t.last_line_partial {
         let line_size = format_size(acc.last_line_bytes());
         let shown = format_size(t.output_bytes);
-        text.push_str(&format!("\n\n[Showing last {shown} of line {end} (line is {line_size}). {full_output}]"));
+        text.push_str(&format!("\n\n[Showing last {shown} of line {start} (line is {line_size}). {full_output}]"));
     } else if t.truncated_by == Some(TruncatedBy::Lines) {
         text.push_str(&format!("\n\n[Showing lines {start}-{end} of {}. {full_output}]", t.total_lines));
     } else {
@@ -337,6 +337,16 @@ impl AgentTool for ShellTool {
                     ShellExecError::Aborted => anyhow!(append_status(&text, "Command aborted")),
                     ShellExecError::TimedOut(secs) => {
                         anyhow!(append_status(&text, &format!("Command timed out after {secs} seconds")))
+                    }
+                    // Both facts matter: the command's real result, and that its background processes
+                    // were still writing output when the timeout hit (upstream #11613).
+                    ShellExecError::TimedOutAfterShellExit { timeout, exit_code, after_seconds } => {
+                        anyhow!(append_status(
+                            &text,
+                            &format!(
+                                "Command timed out after {timeout} seconds. The shell exited with code {exit_code} after {after_seconds} seconds, but background processes it started kept writing output until the timeout."
+                            )
+                        ))
                     }
                     ShellExecError::Failed(error) => error,
                 });

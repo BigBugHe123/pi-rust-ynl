@@ -14,6 +14,7 @@ mod edit;
 mod factories;
 mod file_changes;
 mod operations;
+mod path_utils;
 mod read_write;
 mod search;
 mod shell;
@@ -47,7 +48,7 @@ fn registry_exposes_all_tools() {
     assert!(create_tools(&["read", "nope"], dir.path()).is_err());
     assert!(create_tool("nope", dir.path()).is_none());
     assert!(tool_info("nope").is_none());
-    assert_eq!(tool_info("edit").unwrap().guidelines.len(), 4);
+    assert_eq!(tool_info("edit").unwrap().guidelines.len(), 2);
 }
 
 #[test]

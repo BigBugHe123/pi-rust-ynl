@@ -5,9 +5,10 @@
 use std::sync::{Arc, Weak};
 
 use pi_js::{HostValue, JsError, JsRef};
-use pi_tui::{Component, ComponentRef};
+use pi_tui::{Component, ComponentRef, MouseResponse, TuiMouseEvent};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
 use super::runner::ExtensionRunner;
 
@@ -24,6 +25,10 @@ pub enum ComponentKind {
     Header,
     /// `(tui, editorTheme, keybindings)`; the result is an editor component.
     Editor,
+    /// `(tui, theme)` — placed to the right of the transcript in fullscreen mode.
+    SidePanel,
+    /// `(tui, theme)` — placed below the transcript/status area in fullscreen mode.
+    BottomBar,
 }
 
 /// A component factory an extension handed to the UI. Building runs JavaScript.
@@ -68,6 +73,10 @@ impl ComponentFactory {
     /// The session target the factory's components belong to.
     pub fn target(&self) -> u64 {
         self.target
+    }
+
+    pub(crate) fn runner(&self) -> Weak<ExtensionRunner> {
+        self.runner.clone()
     }
 
     pub(crate) fn host(&self) -> Result<JsRef, String> {
@@ -116,6 +125,9 @@ pub struct CustomRequest {
     /// Report pi as blocked on user input: an inline component while it is visible, an overlay
     /// until `done`.
     pub blocked: Option<(pi_tui::program_status::BlockedKind, String)>,
+    /// pi-rust `signal`: when cancelled, nothing mounts, or the shown component closes, and the
+    /// call resolves without a value.
+    pub cancel: CancellationToken,
 }
 
 /// A JavaScript component (`render`, optional `handleInput`, `invalidate`, `dispose`). Calls
@@ -123,6 +135,7 @@ pub struct CustomRequest {
 pub struct JsComponent {
     component: JsRef,
     handles_input: bool,
+    handles_mouse: bool,
     wants_key_release: bool,
     focusable: bool,
 }
@@ -130,8 +143,13 @@ pub struct JsComponent {
 impl JsComponent {
     pub fn new(component: JsRef) -> Self {
         let has = |name: &str| component.blocking_get(name).is_ok_and(|value| !value.is_undefined());
-        let flags = (has("handleInput"), has("wantsKeyRelease"), has("focused"));
-        Self { component, handles_input: flags.0, wants_key_release: flags.1, focusable: flags.2 }
+        Self {
+            handles_input: has("handleInput"),
+            handles_mouse: has("handleMouse"),
+            wants_key_release: has("wantsKeyRelease"),
+            focusable: has("focused"),
+            component,
+        }
     }
 
     /// The JavaScript object, for calling other methods.
@@ -177,6 +195,14 @@ impl Component for JsComponent {
         if self.handles_input {
             self.call("handleInput", vec![json!(data).into()]);
         }
+    }
+
+    fn handle_mouse(&mut self, event: &TuiMouseEvent) -> Option<MouseResponse> {
+        if !self.handles_mouse {
+            return None;
+        }
+        let result = self.call("handleMouse", vec![json!(event).into()])?;
+        serde_json::from_value(result).ok().map(MouseResponse::Handled)
     }
 
     fn handles_input(&self) -> bool {

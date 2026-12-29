@@ -41,7 +41,10 @@ export default function (pi) {
 		const result = await ctx.ui.custom((_tui, _theme, _keys, done) => ({
 			render: () => ["CUSTOM-FORM"], invalidate() {},
 			handleInput: (data) => {
-				if (data === "x") ctx.ui.confirm("Discard?", "discard changes").then((answer) => { discarded = answer; });
+				if (data === "x") ctx.ui.confirm("Discard?", "discard changes").then((answer) => {
+					discarded = answer;
+					ctx.ui.notify(`answered ${answer}`);
+				});
 				else if (data === "d") done("kept");
 			},
 		}));
@@ -197,6 +200,9 @@ async fn a_confirm_opened_from_a_custom_component_restores_it() {
         ui.send("\x1b").await;
         ui.wait_until("component again", |ui| showing(ui, "CUSTOM-FORM")).await;
         assert!(!showing(&ui, "discard changes"), "{}", ui.screen());
+        // The answer reaches the extension after the component is back on screen; a key sent before it would close
+        // the form with the answer still unset.
+        ui.wait_for("answered false").await;
         ui.send("d").await;
         ui.wait_for("form kept discarded false").await;
     })
@@ -220,7 +226,7 @@ async fn an_open_dialog_stays_visible_when_the_editor_component_is_replaced() {
 }
 
 /// Whether the latest program status report is `blocked` with `kind` and `message`.
-fn reports_blocked(ui: &Ui, expected: Option<(BlockedKind, &str)>) -> bool {
+pub(crate) fn reports_blocked(ui: &Ui, expected: Option<(BlockedKind, &str)>) -> bool {
     let Some(last) = ui.program_statuses().pop() else { return expected.is_none() };
     match expected {
         Some((kind, message)) => {

@@ -8,10 +8,38 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use node_common::*;
+use pi_js::HostFunction;
 use serde_json::json;
 
 async fn within<T>(future: impl std::future::Future<Output = T>) -> T {
     tokio::time::timeout(Duration::from_secs(15), future).await.expect("the call returned in time")
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn startup_tracking_preserves_the_foreground_group() {
+    use std::sync::{Arc, Mutex};
+
+    fn group(pid: u32) -> String {
+        let output = std::process::Command::new("ps").args(["-o", "pgid=", "-p", &pid.to_string()]).output().unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap().trim().to_owned()
+    }
+
+    let (_dir, root) = tempdir();
+    let tracked = Arc::new(Mutex::new(Vec::new()));
+    let mut opts = options(&root, &Arc::new(Capture::default()));
+    let children = Arc::clone(&tracked);
+    opts.track_node_start = Some(Arc::new(move |pid| {
+        children.lock().unwrap().push(pid);
+        Box::new(())
+    }));
+    let Some(runtime) = node_runtime_with(opts) else { return };
+    let pid = within(runtime.eval("process.pid")).await.unwrap().into_json().as_u64().unwrap() as u32;
+    let children = tracked.lock().unwrap();
+    assert_eq!(children.len(), 2, "the probe and the handshake");
+    assert_eq!(children[1], pid);
+    assert_eq!(group(pid), group(std::process::id()));
 }
 
 #[tokio::test]
@@ -26,6 +54,26 @@ async fn raw_writes_to_stdout_do_not_break_calls() {
     assert_eq!(within(runtime.eval("1 + 1")).await.unwrap().into_json(), json!(2));
     within(wait_for(|| capture.stdout().contains("garbage") && capture.stdout().contains("direct{"))).await;
     within(wait_for(|| capture.stderr().contains("oops"))).await;
+}
+
+#[tokio::test]
+async fn large_host_replies_preserve_content_and_following_frames() {
+    let (_dir, root) = tempdir();
+    let Some((runtime, _capture)) = node_runtime(&root) else { return };
+    let text = "😀é\n\"\\".repeat(500_000);
+    let expected = text.clone();
+    runtime.register_host_function("large", HostFunction::sync(move |_| Ok(json!(text).into())));
+    runtime.register_host_function("later", HostFunction::asynchronous(|_| async { Ok(json!("after 😀").into()) }));
+    let value = within(runtime.eval(
+        r#"(async () => {
+  const host = (await import("pi:host")).default;
+  const text = host.call("large");
+  return [text.length, text === "😀é\n\"\\".repeat(500000), await host.call("later")];
+})()"#,
+    ))
+    .await
+    .unwrap();
+    assert_eq!(value.into_json(), json!([expected.encode_utf16().count(), true, "after 😀"]));
 }
 
 #[tokio::test]

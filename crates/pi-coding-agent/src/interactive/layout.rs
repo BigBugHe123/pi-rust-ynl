@@ -12,10 +12,13 @@ use pi_tui::components::{
 use pi_tui::layout_node::StackBasis;
 use pi_tui::terminal_image::{CapabilityOverrides, ImageProtocol, set_capability_overrides};
 use pi_tui::{
-    ComponentRef, Container, ScrollView, ScrollViewHandle, ScrollViewOptions, TerminalRef, Tui, TuiAltScreenOptions,
-    TuiMode as RendererMode, TuiOptions, VStack, WheelScrollLines, component,
+    ComponentRef, Container, HStack, ScrollView, ScrollViewHandle, ScrollViewOptions, TerminalRef, Tui,
+    TuiAltScreenOptions, TuiMode as RendererMode, TuiOptions, VStack, WheelScrollLines, component,
 };
 
+use super::components::fullscreen_chat::FullscreenChat;
+use super::components::slot_panel::SlotPanel;
+use super::extension_transcript::{ChatView, Transcript};
 use super::mode::InteractiveMode;
 use crate::interactive_components::key_display_text;
 use crate::settings::SettingsManager;
@@ -27,6 +30,7 @@ pub(super) struct Layout {
     pub header: Rc<RefCell<Container>>,
     pub loaded_resources: Rc<RefCell<Container>>,
     pub chat: Rc<RefCell<Container>>,
+    pub extension_transcript: Transcript,
     pub document: Rc<RefCell<Container>>,
     pub pending: Rc<RefCell<Container>>,
     pub status: Rc<RefCell<Container>>,
@@ -35,6 +39,12 @@ pub(super) struct Layout {
     pub editor: Rc<RefCell<Container>>,
     pub widgets_below: Rc<RefCell<Container>>,
     pub footer: Rc<RefCell<Container>>,
+    /// Side panel slot: extension children, shown to the right of the transcript in fullscreen.
+    pub side_panel: Rc<RefCell<Container>>,
+    /// The side panel between the transcript and the extensions: draws them at the slot width.
+    pub side_panel_slot: Rc<RefCell<SlotPanel>>,
+    /// Bottom bar slot: shown below the transcript/dock area in fullscreen mode.
+    pub bottom_bar: Rc<RefCell<Container>>,
     /// Fullscreen layout: the transcript scroll view above the fixed input dock.
     pub root: ComponentRef,
     pub transcript: ScrollViewHandle,
@@ -51,15 +61,22 @@ fn entry(child: ComponentRef, options: StackEntryOptions) -> StackChild {
 impl Layout {
     pub fn new(editor: Rc<RefCell<Container>>, settings: &SettingsManager) -> Self {
         let (header, loaded_resources, chat) = (shared_container(), shared_container(), shared_container());
-        let mut document = Container::new();
-        document.add_child(header.clone());
-        document.add_child(loaded_resources.clone());
-        document.add_child(chat.clone());
-        let document = Rc::new(RefCell::new(document));
+        let document = shared_container();
+        let fullscreen = shared_container();
+        for container in [&document, &fullscreen] {
+            container.borrow_mut().add_child(header.clone());
+            container.borrow_mut().add_child(loaded_resources.clone());
+        }
+        let extension_transcript = Transcript::default();
+        let view = |native| component(ChatView::new(native, chat.clone(), extension_transcript.clone()));
+        document.borrow_mut().add_child(view(chat.clone()));
         let (pending, status, footer) = (shared_container(), shared_container(), shared_container());
         let (widgets_above, widgets_below) = (shared_container(), shared_container());
+        let side_panel = shared_container();
+        let side_panel_slot = Rc::new(RefCell::new(SlotPanel::new(side_panel.clone())));
+        let bottom_bar = shared_container();
         let transcript = ScrollView::new(
-            document.clone(),
+            fullscreen.clone(),
             ScrollViewOptions {
                 follow: ScrollFollow::End,
                 primary: true,
@@ -71,6 +88,9 @@ impl Layout {
             },
         );
         let transcript_handle = transcript.handle();
+        fullscreen
+            .borrow_mut()
+            .add_child(view(component(FullscreenChat::new(chat.clone(), transcript_handle.clone()))));
         let dock_options =
             |min_size| StackEntryOptions { shrink: Some(1), min_size: Some(min_size), ..Default::default() };
         let dock = VStack::new(
@@ -84,11 +104,31 @@ impl Layout {
             ],
             StackOptions::default(),
         );
+        // Transcript area: scroll view on the left, optional side panel on the right.
         let transcript_options = StackEntryOptions {
             basis: Some(StackBasis::Fixed(0)),
             grow: Some(1),
             shrink: Some(1),
             min_size: Some(1),
+            ..Default::default()
+        };
+        let side_panel_options = StackEntryOptions {
+            basis: Some(StackBasis::Auto),
+            grow: Some(0),
+            shrink: Some(0),
+            min_size: Some(0),
+            ..Default::default()
+        };
+        let transcript_row = HStack::new(
+            vec![entry(component(transcript), transcript_options), entry(side_panel_slot.clone(), side_panel_options)],
+            StackOptions::default(),
+        );
+        // Transcript row grows to fill; dock and bottom bar are auto-sized.
+        let transcript_row_options = StackEntryOptions {
+            basis: Some(StackBasis::Fixed(0)),
+            grow: Some(1),
+            shrink: Some(1),
+            min_size: Some(0),
             ..Default::default()
         };
         let dock_root_options = StackEntryOptions {
@@ -98,14 +138,26 @@ impl Layout {
             min_size: Some(1),
             ..Default::default()
         };
+        let bottom_bar_options = StackEntryOptions {
+            basis: Some(StackBasis::Auto),
+            grow: Some(0),
+            shrink: Some(1),
+            min_size: Some(0),
+            ..Default::default()
+        };
         let root = VStack::new(
-            vec![entry(component(transcript), transcript_options), entry(component(dock), dock_root_options)],
+            vec![
+                entry(component(transcript_row), transcript_row_options),
+                entry(component(dock), dock_root_options),
+                entry(bottom_bar.clone(), bottom_bar_options),
+            ],
             StackOptions::default(),
         );
         Self {
             header,
             loaded_resources,
             chat,
+            extension_transcript,
             document,
             pending,
             status,
@@ -113,6 +165,9 @@ impl Layout {
             editor,
             widgets_below,
             footer,
+            side_panel,
+            side_panel_slot,
+            bottom_bar,
             root: component(root),
             transcript: transcript_handle,
         }
@@ -171,7 +226,7 @@ pub(super) fn create_tui(
     terminal: TerminalRef,
     settings: &SettingsManager,
     agent_dir: &Path,
-    owner: Weak<InteractiveMode>,
+    owner: impl Fn() -> Option<Rc<InteractiveMode>> + 'static,
 ) -> Tui {
     let options = TuiOptions {
         show_hardware_cursor: Some(settings.show_hardware_cursor()),
@@ -201,7 +256,7 @@ pub(super) fn create_tui(
             })),
             open_url: Some(Rc::new(|url: &str| pi_ai::auth::oauth::open_browser(url))),
             on_right_click_paste: Some(Rc::new(move || {
-                if let Some(mode) = owner.upgrade() {
+                if let Some(mode) = owner() {
                     mode.handle_right_click_paste();
                 }
             })),

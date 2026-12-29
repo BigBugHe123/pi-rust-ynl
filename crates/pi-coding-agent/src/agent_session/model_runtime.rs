@@ -84,7 +84,9 @@ impl ModelRuntime {
         let (mut registry, error) = ModelRegistry::load_lenient(&options.models_path);
         let agent_dir = options.models_path.parent().unwrap_or_else(|| Path::new("."));
         let disabled: HashSet<String> = crate::settings::disabled_providers(agent_dir).into_iter().collect();
-        registry.retain_models(|model| !disabled.contains(&model.provider));
+        if !disabled.is_empty() {
+            registry.retain_models(|model| !disabled.contains(&model.provider));
+        }
         let runtime_store = Arc::new(RuntimeCredentialStore::new(options.credentials));
         let builtin = options.oauth.unwrap_or_else(|| Arc::new(|_: &str| None));
         let extension_oauth: ExtensionOAuth = Arc::default();
@@ -141,7 +143,9 @@ impl ModelRuntime {
 
     pub(super) fn filter_disabled_providers(&self, registry: &mut ModelRegistry) {
         let disabled = read(&self.disabled_providers);
-        registry.retain_models(|model| !disabled.contains(&model.provider));
+        if !disabled.is_empty() {
+            registry.retain_models(|model| !disabled.contains(&model.provider));
+        }
     }
 
     /// Provider ids and display names before global exclusions.
@@ -241,15 +245,26 @@ impl ModelRuntime {
 
     /// Recompute which providers have usable auth.
     pub async fn refresh_configured_providers(&self) {
+        self.refresh_configured_providers_until(None).await;
+    }
+
+    pub(super) async fn refresh_configured_providers_until(&self, deadline: Option<tokio::time::Instant>) {
         let providers = self.registry().providers();
-        let mut configured = HashSet::new();
-        for provider in providers {
-            if self.check_auth(&provider).await {
-                configured.insert(provider);
+        let checks = providers.into_iter().map(|provider| async move {
+            let check = async {
+                if !self.check_auth(&provider).await {
+                    return None;
+                }
+                self.refresh_native_availability(&provider).await;
+                Some(provider)
+            };
+            match deadline {
+                Some(deadline) => tokio::time::timeout_at(deadline, check).await.ok().flatten(),
+                None => check.await,
             }
-        }
-        self.refresh_native_availability(&configured).await;
-        *write(&self.configured) = configured;
+        });
+        let results = futures::future::join_all(checks).await;
+        *write(&self.configured) = results.into_iter().flatten().collect();
         let configured = self.configured_providers();
         self.registry_mut().set_configured_providers(configured);
     }
@@ -290,6 +305,10 @@ impl ModelRuntime {
 impl ModelCatalog for ModelRuntime {
     fn all_chat_models(&self) -> Vec<Model> {
         self.all_models()
+    }
+
+    fn available_chat_models(&self) -> Vec<Model> {
+        self.registry().available_models().into_iter().cloned().collect()
     }
 
     fn has_configured_auth(&self, provider: &str) -> bool {

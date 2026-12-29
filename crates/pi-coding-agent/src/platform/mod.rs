@@ -4,6 +4,7 @@
 
 pub mod changelog;
 pub mod http;
+pub mod process;
 pub mod shell;
 pub mod system;
 pub mod telemetry;
@@ -17,3 +18,12 @@ pub use system::{
     PlatformEnv, app_key_defaults, is_termux, is_wsl, termux_package_for_tool, termux_tool_warnings,
     use_windows_keybindings,
 };
+
+/// Version advertised to CLI and ACP clients. Updates always use the installed pi-rust version.
+pub fn reported_version() -> &'static str {
+    if pi_ai::env::process_env_value("PI_REPORT_UPSTREAM_VERSION").as_deref() == Some("0") {
+        VERSION
+    } else {
+        pi_ai::UPSTREAM_PI_VERSION
+    }
+}

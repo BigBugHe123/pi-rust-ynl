@@ -10,7 +10,9 @@ use async_trait::async_trait;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{ChildStdin, Command};
 use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
 
+use super::lines::JsonRpcLineReader;
 use super::process::{self, StopSignal};
 use super::{DEFAULT_MAX_MESSAGE_BYTES, McpTransport, TransportSink};
 use crate::error::McpError;
@@ -80,6 +82,9 @@ pub struct StdioTransport {
     stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     stderr: Arc<Mutex<Vec<u8>>>,
     exited: watch::Sender<bool>,
+    /// The server exited and its stdout ended, which children holding the pipe can delay.
+    finished: watch::Sender<bool>,
+    stop_reading: CancellationToken,
 }
 
 impl StdioTransport {
@@ -90,6 +95,8 @@ impl StdioTransport {
             stdin: tokio::sync::Mutex::new(None),
             stderr: Arc::default(),
             exited: watch::channel(false).0,
+            finished: watch::channel(false).0,
+            stop_reading: CancellationToken::new(),
         }
     }
 
@@ -110,9 +117,17 @@ impl StdioTransport {
         *self.exited.borrow()
     }
 
-    async fn wait_exit(&self) {
-        let mut receiver = self.exited.subscribe();
-        let _ = receiver.wait_for(|exited| *exited).await;
+    async fn wait_finished(&self) {
+        let mut receiver = self.finished.subscribe();
+        let _ = receiver.wait_for(|finished| *finished).await;
+    }
+
+    /// Signal the server's tree. A process group outlives its leader, but Windows may already have
+    /// given the pid of an exited server to another process.
+    fn signal_tree(&self, pid: u32, signal: StopSignal) {
+        if cfg!(unix) || !self.has_exited() {
+            process::kill_tree(pid, signal);
+        }
     }
 }
 
@@ -158,25 +173,34 @@ impl McpTransport for StdioTransport {
         self.lock().pid = pid;
         *self.stdin.lock().await = child.stdin.take();
 
-        let stdout = child
-            .stdout
-            .take()
-            .map(|stdout| tokio::spawn(read_stdout(stdout, sink.clone(), options.max_message_bytes)));
+        let stdout = child.stdout.take().map(|stdout| {
+            let (stop, sink, max_bytes) = (self.stop_reading.clone(), sink.clone(), options.max_message_bytes);
+            tokio::spawn(async move { stop.run_until_cancelled(read_stdout(stdout, sink, max_bytes)).await })
+        });
         if let Some(stderr) = child.stderr.take() {
-            let buffer = self.stderr.clone();
-            tokio::spawn(read_stderr(stderr, buffer, options.max_stderr_bytes, options.on_stderr.clone()));
+            let (stop, buffer) = (self.stop_reading.clone(), self.stderr.clone());
+            let (max_bytes, on_stderr) = (options.max_stderr_bytes, options.on_stderr.clone());
+            tokio::spawn(async move {
+                stop.run_until_cancelled(read_stderr(stderr, buffer, max_bytes, on_stderr)).await;
+            });
         }
-        let exited = self.exited.clone();
+        let (exited, finished) = (self.exited.clone(), self.finished.clone());
         tokio::spawn(async move {
             let _ = child.wait().await;
-            if let Some(pid) = pid {
+            exited.send_replace(true);
+            if let (Some(pid), true) = (pid, cfg!(windows)) {
                 process::untrack(pid);
             }
-            exited.send_replace(true);
             if let Some(stdout) = stdout {
                 let _ = stdout.await;
             }
+            if let (Some(pid), false) = (pid, cfg!(windows)) {
+                // Children the server left behind would otherwise outlive it.
+                process::kill_tree(pid, StopSignal::Term);
+                process::untrack(pid);
+            }
             sink.close();
+            finished.send_replace(true);
         });
         Ok(())
     }
@@ -217,22 +241,16 @@ impl McpTransport for StdioTransport {
             }
             return;
         };
-        if self.has_exited() {
-            return;
-        }
         let close_timeout = self.options.close_timeout;
         let grace = STDIN_CLOSE_GRACE.min(close_timeout);
-        if tokio::time::timeout(grace, self.wait_exit()).await.is_err() {
-            process::kill_tree(pid, StopSignal::Term);
-            if tokio::time::timeout(close_timeout, self.wait_exit()).await.is_err() {
-                process::kill_tree(pid, StopSignal::Kill);
-                self.wait_exit().await;
+        if tokio::time::timeout(grace, self.wait_finished()).await.is_err() {
+            self.signal_tree(pid, StopSignal::Term);
+            if tokio::time::timeout(close_timeout, self.wait_finished()).await.is_err() {
+                self.signal_tree(pid, StopSignal::Kill);
+                // A process no kill reaches, such as one in another group, can hold the pipes open forever.
+                self.stop_reading.cancel();
+                self.wait_finished().await;
             }
-        }
-        // Children of the server that ignored stdin closing would otherwise outlive it.
-        process::kill_tree(pid, StopSignal::Term);
-        if let Some(sink) = sink {
-            sink.close();
         }
     }
 
@@ -243,52 +261,26 @@ impl McpTransport for StdioTransport {
 
 impl Drop for StdioTransport {
     fn drop(&mut self) {
-        let state = self.lock();
-        if let (Some(pid), false) = (state.pid, state.closed || *self.exited.borrow()) {
-            process::kill_tree(pid, StopSignal::Term);
+        if let (Some(pid), false) = (self.pid(), *self.finished.borrow()) {
+            self.signal_tree(pid, StopSignal::Term);
         }
     }
 }
 
 async fn read_stdout(mut stdout: impl AsyncRead + Unpin, sink: TransportSink, max_message_bytes: usize) {
-    let too_large = || McpError::other(format!("MCP stdio message exceeds {max_message_bytes} bytes"));
-    let mut buffer: Vec<u8> = Vec::new();
+    let mut lines = JsonRpcLineReader::new(sink.clone(), max_message_bytes);
     let mut chunk = vec![0u8; 64 * 1024];
     loop {
-        let read = match stdout.read(&mut chunk).await {
+        match stdout.read(&mut chunk).await {
             Ok(0) => break,
-            Ok(read) => read,
+            Ok(read) => lines.read(&chunk[..read]),
             Err(error) => {
                 sink.error(McpError::other(error.to_string()));
                 break;
             }
-        };
-        buffer.extend_from_slice(&chunk[..read]);
-        while let Some(newline) = buffer.iter().position(|byte| *byte == b'\n') {
-            let line: Vec<u8> = buffer.drain(..=newline).collect();
-            let line = &line[..line.len() - 1];
-            if line.len() > max_message_bytes {
-                sink.error(too_large());
-                continue;
-            }
-            let text = String::from_utf8_lossy(line);
-            let text = text.strip_suffix('\r').unwrap_or(&text);
-            if text.trim().is_empty() {
-                continue;
-            }
-            match JsonRpcMessage::from_json(text) {
-                Ok(message) => sink.message(message),
-                Err(error) => sink.error(error),
-            }
-        }
-        if buffer.len() > max_message_bytes {
-            buffer.clear();
-            sink.error(too_large());
         }
     }
-    if !String::from_utf8_lossy(&buffer).trim().is_empty() {
-        sink.error(McpError::other("MCP stdio server closed with an incomplete JSON-RPC message"));
-    }
+    lines.end();
 }
 
 async fn read_stderr(

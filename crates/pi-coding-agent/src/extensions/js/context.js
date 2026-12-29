@@ -5,10 +5,10 @@ import { call, callAsync, errorMessage, optional, registerCallback, releaseCallb
 import { rustOAuth } from "./provider_oauth.js";
 import { createUiContext } from "./ui.js";
 
-// pi-rust: the entries of this runtime's own session (target 0), and the same objects by id.
-// `getEntries()` copies only the ones appended since its last call, and all of them again when
-// Rust reports a new generation.
-let ownEntries = { generation: null, entries: [], byId: new Map() };
+// pi-rust: the entries of this runtime's own session (target 0), the same objects by id, and the
+// `parentId` each one held when it arrived. `getEntries()` copies only the ones appended since its
+// last call, and all of them again when Rust reports a new generation.
+let ownEntries = { generation: null, entries: [], byId: new Map(), parents: new Map(), leaf: null };
 // Message objects that `message_end` handlers saw, by the id of their entry: as upstream's entry,
 // the copied entry holds the object. Weak, since only code that keeps the object can compare it.
 const endedMessages = new Map();
@@ -39,14 +39,35 @@ function ownSessionEntries() {
 	const { generation, entries } = ownEntries;
 	const added = call("session.read", 0, "entriesSince", generation, entries.length);
 	if (added.generation !== generation || added.start !== entries.length) {
-		ownEntries = { generation: added.generation, entries: [], byId: new Map() };
+		ownEntries = { generation: added.generation, entries: [], byId: new Map(), parents: new Map(), leaf: null };
 	}
 	for (const entry of added.entries) {
 		const own = withEndedMessage(entry);
 		ownEntries.entries.push(own);
 		ownEntries.byId.set(own.id, own);
+		ownEntries.parents.set(own.id, own.parentId ?? null);
 	}
+	// Leaf moves do not append, so the leaf comes with the entries rather than from them.
+	ownEntries.leaf = added.leaf ?? null;
 	return ownEntries.entries;
+}
+
+/**
+ * pi-rust: `getBranch(fromId)` of this runtime's own session over the cached entries. It walks
+ * the ids and parents as they arrived, so rewriting a returned entry cannot change the path, and
+ * stops as `SessionManager::get_branch` does.
+ */
+function ownBranch(fromId) {
+	ownSessionEntries();
+	const { entries, byId, parents, leaf } = ownEntries;
+	const path = [];
+	let id = fromId ?? leaf;
+	while (id !== null && byId.has(id)) {
+		path.push(byId.get(id));
+		if (path.length > entries.length) break;
+		id = parents.get(id) ?? null;
+	}
+	return path.reverse();
 }
 
 /**
@@ -72,6 +93,16 @@ export function boundaryContext(plan) {
 	return { contextEntries, contextMessages, llmMessages, pendingMessages: plan.pendingMessages, canContinue: plan.canContinue };
 }
 
+/** pi-rust: upstream's nested `getTree()` from the flat nodes Rust sends, linked without recursion. */
+function linkTree(flat) {
+	if (!flat) return [];
+	const nodes = flat.nodes.map(({ entry, label, labelTimestamp }) => ({ entry, children: [], label, labelTimestamp }));
+	flat.nodes.forEach(({ children }, index) => {
+		for (const child of children) nodes[index].children.push(nodes[child]);
+	});
+	return flat.roots.map((index) => nodes[index]);
+}
+
 /** The session tree and its concrete manager's custom-entry writer. */
 export function createSessionManagerView(target, assertActive) {
 	const read = (method, ...args) => optional(call("session.read", target, method, ...args));
@@ -88,13 +119,14 @@ export function createSessionManagerView(target, assertActive) {
 		getLeafEntry: () => read("getLeafEntry"),
 		getEntry: (id) => read("getEntry", id),
 		getLabel: (id) => read("getLabel", id),
-		getBranch: (fromId) => read("getBranch", fromId ?? null) ?? [],
+		getBranch: (fromId) => (target === 0 ? ownBranch(fromId ?? null) : (read("getBranch", fromId ?? null) ?? [])),
 		buildContextEntries: () => read("buildContextEntries") ?? [],
 		buildSessionProjection: () => read("buildSessionProjection"),
 		buildSessionContext: () => read("buildSessionContext"),
 		getHeader: () => read("getHeader") ?? null,
 		getEntries: () => (target === 0 ? ownSessionEntries().slice() : (read("getEntries") ?? [])),
-		getTree: () => read("getTree") ?? [],
+		findCustomMessageIds: (customType, ids) => read("findCustomMessageIds", customType, ids),
+		getTree: () => linkTree(read("getTree")),
 		getSessionName: () => read("getSessionName"),
 	};
 }
@@ -147,8 +179,38 @@ export function createModelRegistry(target, makeStream, group = "models", assert
 
 const TARGET = Symbol("pi-rust context target");
 
+// Upstream hands out the session's own model object, so reads compare equal until it changes.
+const models = new Map();
+
+/** The model of session `target`, the same object while it is unchanged; `chosen` from setModel becomes it. */
+export function sessionModel(target, chosen) {
+	const current = optional(call("ctx.model", target));
+	if (current == null) {
+		models.delete(target);
+		return current;
+	}
+	const key = JSON.stringify(current);
+	if (chosen !== undefined) models.set(target, { key, model: chosen });
+	const kept = models.get(target);
+	if (kept?.key === key) return kept.model;
+	models.set(target, { key, model: current });
+	return current;
+}
+
 /** The session target of a context from this module; 0, this runtime's own session, for other values. */
 export const contextTarget = (ctx) => ctx?.[TARGET] ?? 0;
+
+// One UI context per runner and target, which every context shares, as upstream's share the
+// runner's `uiContext`.
+const uiContexts = new WeakMap();
+
+function uiContextFor(runner, target) {
+	let byTarget = uiContexts.get(runner);
+	if (!byTarget) uiContexts.set(runner, (byTarget = new Map()));
+	let ui = byTarget.get(target);
+	if (!ui) byTarget.set(target, (ui = createUiContext(target, (kind, title, run) => runner.withUIPrompt(kind, title, run))));
+	return ui;
+}
 
 /** The plain extension context; `runner` supplies the UI and the staleness check. */
 export function createContext(runner, target = 0) {
@@ -159,7 +221,7 @@ export function createContext(runner, target = 0) {
 		active();
 		return optional(call(op, target, ...args));
 	};
-	const ui = createUiContext(target, (kind, title, run) => runner.withUIPrompt(kind, title, run));
+	const ui = uiContextFor(runner, target);
 	return {
 		[TARGET]: target,
 		get ui() {
@@ -184,7 +246,8 @@ export function createContext(runner, target = 0) {
 			return runner.modelRegistryFor(target);
 		},
 		get model() {
-			return read("ctx.model");
+			active();
+			return sessionModel(target);
 		},
 		get scopedModels() {
 			return read("ctx.scopedModels") ?? [];
@@ -199,7 +262,7 @@ export function createContext(runner, target = 0) {
 		},
 		abort: () => read("ctx.abort"),
 		hasPendingMessages: () => Boolean(read("ctx.hasPendingMessages")),
-		shutdown: () => read("ctx.shutdown"),
+		shutdown: (options) => read("ctx.shutdown", options?.then ?? null),
 		getContextUsage: () => read("ctx.contextUsage"),
 		getContextBreakdown: () => read("ctx.contextBreakdown"),
 		compact: (options) => {

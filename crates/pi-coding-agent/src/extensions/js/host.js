@@ -2,7 +2,9 @@
 // providers, and virtual models to the Rust extension host through `createHost()`.
 import { createEventBus, createExtension, createExtensionAPI, createRuntime } from "./api.js";
 import * as bridge from "./bridge.js";
-import { call, callAsync, errorMessage, optional, registerCallback, releaseCallback, signalFor } from "./bridge.js";
+import { call, callAsync, errorMessage, optional, registerCallback, releaseCallback, signalFor, streamEvents } from "./bridge.js";
+import { hasSelectorPatch, renderPatchedComponent, syncMessagePatches } from "./component_patches.js";
+import { builtinRenderer, isBuiltinRenderer } from "./builtin_render.js";
 import { createNativeState, nativeFactory } from "./native.js";
 import { hostMethods, toJson } from "./native_host.js";
 import { nativeCallbacks, setHostRuntime } from "./native_provider.js";
@@ -16,6 +18,8 @@ import { routeStderr } from "./stderr_route.js";
 import { sessionStream } from "./stream.js";
 import { currentTheme } from "./theme.js";
 import * as ui from "./ui.js";
+import { setTranscriptHost } from "./transcript.js";
+import { keyHint, keyText } from "../pi-coding-agent/src/modes/interactive/components/keybinding-hints.ts";
 
 export function toolDescriptor(definition, sourceInfo, extensionPath) {
 	return {
@@ -36,11 +40,22 @@ export function toolDescriptor(definition, sourceInfo, extensionPath) {
 		hasPrepareArguments: typeof definition.prepareArguments === "function",
 		hasPrepareLoadout: typeof definition.prepareLoadout === "function",
 		hasReachesTools: typeof definition.reachesTools === "function",
+		hasDirectCallError: typeof definition.directCallError === "function",
 		hasRenderCall: typeof definition.renderCall === "function",
 		hasRenderResult: typeof definition.renderResult === "function",
 		sourceInfo,
 		extensionPath,
 		native: definition._piNative,
+	};
+}
+
+/** The loadout `prepareLoadout` and `directCallError` get: the data Rust sends, with upstream's accessor methods. */
+export function loadoutView(loadout) {
+	return {
+		...loadout,
+		getExposure: (tool) => loadout.exposures?.[tool] ?? "direct",
+		getNamespace: (tool) => loadout.namespaces?.[tool],
+		getPromptGuidelines: (tool) => loadout.guidelines?.[tool] ?? [],
 	};
 }
 
@@ -57,7 +72,12 @@ function modelCallbacks(runtime, createContext) {
 			const provider = runtime.providers.get(name)?.config;
 			if (!provider?.streamSimple) throw new Error(`Provider ${name} has no streamSimple`);
 			const stream = provider.streamSimple(model, context, { ...options, signal: signalFor(options.signal) });
-			for await (const event of stream) call("stream.event", sink, event);
+			const send = streamEvents(sink);
+			try {
+				for await (const event of stream) send(event);
+			} finally {
+				send.flush();
+			}
 			return null;
 		},
 		async providerRefreshModels(name, context) {
@@ -103,22 +123,28 @@ function modelCallbacks(runtime, createContext) {
 export function createHost(config) {
 	let dirty = false;
 	let scheduled = false;
-	const runtime = createRuntime((immediate) => {
-		dirty = true;
-		if (immediate) host.flush();
-		else if (!scheduled) {
-			scheduled = true;
-			queueMicrotask(() => {
-				scheduled = false;
-				host.flush();
-			});
-		}
-	});
+	const runtime = createRuntime(
+		(immediate) => {
+			dirty = true;
+			if (immediate) host.flush();
+			else if (!scheduled) {
+				scheduled = true;
+				queueMicrotask(() => {
+					scheduled = false;
+					host.flush();
+				});
+			}
+		},
+		() => host.flush(),
+	);
 	setHostRuntime(runtime);
 	const runner = new Runner(runtime, sessionStream);
 	const eventBus = createEventBus();
 	const libraryMethods = new Map();
 	let loading;
+	// Upstream `setupCli` replaces `process.emitWarning` with a no-op in the process extensions run
+	// in, so warnings such as `node:sqlite`'s ExperimentalWarning never reach the terminal.
+	process.emitWarning = () => {};
 	routeStderr(() => (loading ? [...runner.extensions, loading] : runner.extensions));
 
 	/** Drop tools of a native extension whose child exited; Rust removes them from the session. */
@@ -159,6 +185,41 @@ export function createHost(config) {
 			for (const [name, value] of ext[key]) if (!all.has(name)) all.set(name, value);
 		}
 		return all;
+	};
+
+	// A JS resolver can start or stop claiming tools when its extension reads or edits settings.
+	const refreshRenderers = (command) => {
+		syncMessagePatches();
+		const changed = runner.extensions.some((ext) =>
+			!ext.native && ext.toolRenderers.length && (!command || ext.commands.get(command.name)?.handler === command.handler)
+		);
+		if (changed) call("ui.refreshToolRenderers");
+	};
+
+	// Each pass offers only discovered files. Keep their original slots and source metadata.
+	const prepare = async (entries, loaders, flags, errors) => {
+		const factories = new Map();
+		const pending = new Set(entries.filter(e => !e.native).map(e => e.resolvedPath));
+		for (const path of loaders) pending.delete(path);
+		for (const path of loaders) {
+			try {
+				const { loadExtensions } = await import(path);
+				if (!loadExtensions) continue;
+				const result = await loadExtensions([...pending], { flags: { ...flags }, agentDir: call("config.info").agentDir });
+				if (result == null) continue;
+				if (!(result instanceof Map)) throw new TypeError("loadExtensions must return a Map");
+				for (const file of pending) {
+					const factory = result.get(file);
+					if (typeof factory !== "function") continue;
+					factories.set(file, factory);
+					pending.delete(file);
+				}
+			} catch (error) {
+				errors.push({ path, error: `Extension loader failed: ${errorMessage(error)}` });
+			}
+		}
+		if (pending.size) call("prefetch", [...pending]);
+		return factories;
 	};
 
 	const host = {
@@ -209,15 +270,17 @@ export function createHost(config) {
 			return toJson(await handler(params));
 		},
 		/** Load extension files in order; failures are collected, not thrown. */
-		async load(entries) {
+		async load(entries, loaders, flags) {
 			// Upstream installs the app keybindings at startup; component key hints read them.
 			ui.appKeybindings();
 			const errors = [];
+			const factories = loaders && await prepare(entries, loaders, flags, errors);
 			for (const entry of entries) {
 				loading = { path: entry.path, resolvedPath: entry.resolvedPath };
 				try {
 					const native = entry.native && { ...entry.native, extensionPath: entry.path };
-					const module = native ? { default: nativeFactory(native) } : await import(entry.resolvedPath);
+					const supplied = native ? nativeFactory(native) : factories?.get(entry.resolvedPath);
+					const module = supplied ? { default: supplied } : await import(entry.resolvedPath);
 					call("timing", `${entry.path} module import`);
 					const factory = typeof module.default === "function" ? module.default : module;
 					if (typeof factory !== "function") {
@@ -225,7 +288,10 @@ export function createHost(config) {
 						continue;
 					}
 					const extension = createExtension(entry.path, entry.resolvedPath, entry.sourceInfo);
-					if (native) native.forgetTools = (names) => forgetTools(extension, names);
+					if (native) {
+						extension.native = true;
+						native.forgetTools = (names) => forgetTools(extension, names);
+					}
 					const load = createExtensionAPI(extension, runtime, config.cwd, eventBus);
 					try {
 						await factory(load.api);
@@ -245,11 +311,38 @@ export function createHost(config) {
 			host.flush();
 			return errors;
 		},
+		/** Order the extensions as `paths`, after inline ones. What they registered stays. */
+		order(paths) {
+			const order = new Map(paths.map((path, index) => [path, index]));
+			const position = (extension) => order.get(extension.path) ?? -1;
+			runner.extensions.sort((a, b) => position(a) - position(b));
+			dirty = true;
+			host.flush();
+		},
+		/** Upstream `detectExtensionConflicts`. A tool of another extension replaces a built-in one instead. */
+		conflicts() {
+			const conflicts = [];
+			const owners = { tools: new Map(), flags: new Map() };
+			for (const extension of runner.extensions) {
+				if (extension.path.startsWith("builtin:")) continue;
+				for (const kind of ["tools", "flags"]) {
+					for (const name of extension[kind].keys()) {
+						const owner = owners[kind].get(name);
+						if (owner && owner !== extension.path) {
+							const label = kind === "tools" ? `Tool "${name}"` : `Flag "--${name}"`;
+							conflicts.push({ path: extension.path, error: `${label} conflicts with ${owner}` });
+						} else owners[kind].set(name, extension.path);
+					}
+				}
+			}
+			return conflicts;
+		},
 		bindModels: () => runtime.bindModels(),
 		contextProvider: (method, name, config) => plain(runtime.contextProvider(method, name, config), method) ?? null,
 		flagValues: () => Object.fromEntries(runtime.flagValues),
 		bind() {
 			runtime.bind();
+			syncMessagePatches();
 			dirty = true;
 			host.flush();
 		},
@@ -285,7 +378,7 @@ export function createHost(config) {
 				})),
 				flags,
 				shortcuts: runner.extensions.flatMap((ext) =>
-					[...ext.shortcuts.values()].map(({ shortcut, description, extensionPath }) => ({ shortcut, description, extensionPath })),
+					[...ext.shortcuts.values()].map(({ shortcut, description, extensionPath, when }) => ({ shortcut, description, extensionPath, when })),
 				),
 				messageRenderers: [...firstPerName("messageRenderers").keys()],
 				entryRenderers: [...firstPerName("entryRenderers").keys()],
@@ -296,10 +389,16 @@ export function createHost(config) {
 			});
 		},
 		hasHandlers: (type) => runner.hasHandlers(type),
-		emit: (event) => runner.emit(typeof event.signal === "number" ? { ...event, signal: signalFor(event.signal) } : event),
+		async emit(event) {
+			const result = await runner.emit(typeof event.signal === "number" ? { ...event, signal: signalFor(event.signal) } : event);
+			if (event.type === "session_start") refreshRenderers();
+			return result;
+		},
 		emitToolCall: (event) => runner.emitToolCall(event),
 		emitToolResult: (event) => runner.emitToolResult(event),
 		emitMessageEnd: (event, entryId) => runner.emitMessageEnd(event, optional(entryId)),
+		emitMessageUpdate: (update) => runner.emitMessageUpdate(update),
+		emitMessageDelta: (type, contentIndex, delta, meta, args) => runner.emitMessageDelta(type, contentIndex, delta, meta, args),
 		emitMessageDisplay: (event) => runner.emitMessageDisplay(event),
 		emitContext: (messages) => runner.emitContext(messages),
 		emitBeforeProviderRequest: (payload) => runner.emitBeforeProviderRequest(payload),
@@ -337,15 +436,8 @@ export function createHost(config) {
 		sdkTool: (key, target, method, ...args) => customToolCall(runner, key, target, method, ...args),
 		prepareArguments: (name, args) => findTool(name)?.prepareArguments?.(args) ?? args,
 		reachesTools: (name, input) => findTool(name)?.reachesTools?.(input) ?? [],
-		prepareLoadout(name, loadout) {
-			const view = {
-				...loadout,
-				getExposure: (tool) => loadout.exposures?.[tool] ?? "direct",
-				getNamespace: (tool) => loadout.namespaces?.[tool],
-				getPromptGuidelines: (tool) => loadout.guidelines?.[tool] ?? [],
-			};
-			return findTool(name)?.prepareLoadout?.(view) ?? null;
-		},
+		prepareLoadout: (name, loadout) => findTool(name)?.prepareLoadout?.(loadoutView(loadout)) ?? null,
+		directCallError: (name, toolName, loadout) => findTool(name)?.directCallError?.(toolName, loadoutView(loadout)) ?? null,
 		async runCommand(name, args) {
 			const command = resolveCommands().find((candidate) => candidate.invocationName === name);
 			if (!command) return false;
@@ -354,6 +446,7 @@ export function createHost(config) {
 			} catch (error) {
 				runner.emitError({ extensionPath: `command:${name}`, event: "command", error: errorMessage(error) });
 			}
+			refreshRenderers(command);
 			return true;
 		},
 		async commandCompletions(name, prefix) {
@@ -386,7 +479,12 @@ export function createHost(config) {
 			const provider = apiProviders.get(api)?.provider;
 			if (!provider) throw new Error(`No provider registered for API: ${api}`);
 			const stream = provider.streamSimple(model, context, { ...options, signal: signalFor(options.signal) });
-			for await (const event of stream) call("stream.event", sink, event);
+			const send = streamEvents(sink);
+			try {
+				for await (const event of stream) send(event);
+			} finally {
+				send.flush();
+			}
 			return null;
 		},
 		...modelCallbacks(runtime, () => runner.createContext()),
@@ -394,21 +492,29 @@ export function createHost(config) {
 		createComponent: ui.createComponent,
 		autocompleteChain: ui.autocompleteChain,
 		autocomplete: ui.autocomplete,
+		setEditorAutocomplete: ui.setEditorAutocomplete,
+		getEditorDraft: ui.getEditorDraft,
+		setEditorDraft: ui.setEditorDraft,
 		terminalInput: ui.terminalInput,
+		hasSelectorPatch,
+		renderPatchedComponent(input, width) {
+			return renderPatchedComponent(input, width, host.transformMarkdown);
+		},
 		renderMessage(customType, message, options) {
 			const renderer = firstPerName("messageRenderers").get(customType);
-			return renderer ? (renderer(message, options, currentTheme()) ?? null) : null;
+			return renderer ? (renderer(message, { ...options, keyText, keyHint }, currentTheme()) ?? null) : null;
 		},
 		renderEntry(customType, entry, options) {
 			const renderer = firstPerName("entryRenderers").get(customType);
-			return renderer ? (renderer(entry, options, currentTheme()) ?? null) : null;
+			return renderer ? (renderer(entry, { ...options, keyText, keyHint }, currentTheme()) ?? null) : null;
 		},
 		/** Renderers of calls to `toolName`: extension resolvers in load order, then the tool's own. */
 		toolRenderers(toolName) {
 			const resolvers = runner.extensions.flatMap((ext) => ext.toolRenderers);
 			const base = () => {
 				const tool = findTool(toolName);
-				return tool ? { renderShell: tool.renderShell, renderCall: tool.renderCall, renderResult: tool.renderResult } : undefined;
+				if (tool) return { renderShell: tool.renderShell, renderCall: tool.renderCall, renderResult: tool.renderResult };
+				return resolvers.length ? builtinRenderer(toolName) : undefined;
 			};
 			const resolve = (index) => (index < resolvers.length ? resolvers[index](toolName, () => resolve(index + 1)) : base());
 			return resolve(0) ?? null;
@@ -416,7 +522,7 @@ export function createHost(config) {
 		/** Which renderers `toolName` has: `{ call, result, shell }`, or null. */
 		toolRendererInfo(toolName) {
 			const renderers = host.toolRenderers(toolName);
-			if (!renderers?.renderCall && !renderers?.renderResult) return null;
+			if (isBuiltinRenderer(renderers) || (!renderers?.renderCall && !renderers?.renderResult)) return null;
 			return { call: Boolean(renderers.renderCall), result: Boolean(renderers.renderResult), shell: renderers.renderShell ?? "default" };
 		},
 		renderToolCall(toolName, args, context) {
@@ -469,6 +575,7 @@ export function createHost(config) {
 		},
 		theme: () => currentTheme(),
 	};
+	setTranscriptHost(host, toolRenderState);
 	return host;
 }
 
@@ -487,6 +594,8 @@ function toolRenderContext(context, slot) {
 		state: entry.state,
 		lastComponent: entry.last[slot],
 		invalidate: () => call("ui.invalidateTool", context.toolCallId),
+		keyText,
+		keyHint,
 	};
 	const keep = (component) => {
 		entry.last[slot] = component ?? undefined;

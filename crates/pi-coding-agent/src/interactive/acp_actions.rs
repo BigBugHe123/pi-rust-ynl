@@ -1,4 +1,4 @@
-//! `/acp` actions that need the session or the terminal: log in, set as default, and `/acp mode`.
+//! `/acp` actions that need the session or the terminal.
 
 use std::rc::Rc;
 
@@ -34,9 +34,13 @@ impl InteractiveMode {
             .collect()
     }
 
-    /// Rebuilds the editor commands after a turn of an ACP agent, which can change its commands.
-    pub(super) fn refresh_acp_commands(&self) {
-        if self.session().model().is_some_and(|model| model.api == acp::API) {
+    /// A first prompt may have opened the session without going through an ACP control.
+    pub(super) fn refresh_acp_session(&self) {
+        let session = self.session();
+        let Some(model) = session.model().filter(|model| model.api == acp::API) else { return };
+        if let Some(info) = acp::session_info(&model.provider, &session.session_id()) {
+            self.apply_acp_session_info(&info);
+        } else {
             self.setup_autocomplete_provider();
         }
     }
@@ -44,7 +48,7 @@ impl InteractiveMode {
     /// Shows the auth methods of the agent and runs the chosen one: a terminal method runs while
     /// the TUI is stopped, an agent method goes to `authenticate`.
     pub(super) fn acp_login(&self, entry: AcpAgentEntry) {
-        let launch = register::launch(&entry);
+        let launch = register::launch_in(&entry, &self.settings());
         let cwd = self.session().cwd().to_path_buf();
         self.spawn(move |mode| async move {
             mode.show_status(&format!("Starting {}...", entry.name));
@@ -70,10 +74,10 @@ impl InteractiveMode {
             else {
                 return;
             };
-            if let Some(terminal) = &method.terminal {
-                if let Err(error) = run_in_terminal(&mode, terminal).await {
-                    return mode.show_error(&error);
-                }
+            if let Some(terminal) = &method.terminal
+                && let Err(error) = run_in_terminal(&mode, terminal).await
+            {
+                return mode.show_error(&error);
             }
             mode.show_status(&format!("Checking the {} login...", entry.name));
             let method_id = method.terminal.is_none().then(|| method.id.clone());
@@ -81,6 +85,31 @@ impl InteractiveMode {
                 tokio::spawn(async move { acp::authenticate(&launch, &cwd, method_id.as_deref()).await }).await;
             match result {
                 Ok(Ok(())) => mode.show_status(&format!("Logged in to {}", entry.name)),
+                Ok(Err(error)) => mode.show_error(&error),
+                Err(error) => mode.show_error(&error.to_string()),
+            }
+        });
+    }
+
+    pub(super) fn acp_account(&self, entry: AcpAgentEntry, logout: bool) {
+        let launch = register::launch_in(&entry, &self.settings());
+        let session = self.session();
+        self.spawn(move |mode| async move {
+            if logout && !mode.ask_confirm("Log out?", &format!("Log out of {} for this account?", entry.name)).await {
+                return;
+            }
+            let result = tokio::spawn(async move {
+                if logout {
+                    acp::logout(&launch, session.cwd()).await?;
+                    acp::close_provider(&launch.provider, &session.session_id()).await;
+                    Ok("Logged out".into())
+                } else {
+                    acp::auth_status(&launch, session.cwd()).await
+                }
+            })
+            .await;
+            match result {
+                Ok(Ok(text)) => mode.show_status(&text),
                 Ok(Err(error)) => mode.show_error(&error),
                 Err(error) => mode.show_error(&error.to_string()),
             }
@@ -132,10 +161,28 @@ impl InteractiveMode {
                 return mode.show_error(&format!("{} is not enabled", entry.name));
             };
             match session.set_model(model, true).await {
-                Ok(()) => mode.show_status(&format!("{} is the default model provider", entry.name)),
+                Ok(()) => {
+                    mode.show_status(&format!("{} is the default model provider", entry.name));
+                    mode.prepare_acp_session().await;
+                }
                 Err(error) => mode.show_error(&format!("{error:#}")),
             }
         });
+    }
+
+    pub(super) fn acp_auto_approve(&self, choice: &str) {
+        let session = self.session();
+        let Some(model) = session.model().filter(super::acp_session::is_registered_acp) else {
+            return self.show_warning("Select an installed ACP agent with /model first.");
+        };
+        let provider = &model.provider;
+        let permissions = &session.acp_permissions;
+        match choice {
+            "on" | "off" => permissions.set_auto_approve(provider, choice == "on"),
+            "" | "status" => {}
+            _ => return self.show_error("Usage: /acp auto-approve on|off|status"),
+        }
+        permissions.notify_status(self.extension_ui().as_ref(), provider);
     }
 
     /// `/acp mode`: the modes, permissions, and other settings the ACP agent of the current model

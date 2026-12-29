@@ -6,8 +6,10 @@ mod components;
 mod components_b;
 mod components_c;
 mod context;
+mod custom_abort;
 mod dialogs;
 mod diff;
+mod extension_components;
 mod extension_dialogs;
 mod extensions;
 mod gaps;
@@ -16,6 +18,7 @@ mod host_additions;
 mod init;
 mod interrupt;
 mod keys;
+mod message_patches;
 mod notify;
 mod prompt_history;
 mod quit;
@@ -104,6 +107,8 @@ async fn clear_during_a_turn_does_not_queue_a_prompt() {
             let ui = start(Options { responses: vec![FauxResponse::Hang], ..Options::default() }).await;
             ui.submit("active prompt").await;
             ui.wait_until("the active turn", |ui| ui.session().is_streaming()).await;
+            // The session streams before the UI draws the prompt; a slow runner can show the warning first.
+            ui.wait_until("the prompt on screen", |ui| ui.screen().contains("active prompt")).await;
             ui.send("/clear").await;
             ui.send(submit).await;
             ui.wait_for("Wait for the current work to finish before clearing chat.").await;

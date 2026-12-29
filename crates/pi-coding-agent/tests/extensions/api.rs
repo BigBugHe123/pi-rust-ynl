@@ -2,6 +2,7 @@
 
 use pi_ai::providers::faux::FauxResponse;
 use pi_coding_agent::markdown_transform::{MarkdownMessageType, MarkdownTransformContext};
+use pi_coding_agent::session::usage::{UsageCostBreakdownEntry, usage_cost_breakdown};
 use pi_tui::Component;
 use serde_json::{Value, json};
 
@@ -91,6 +92,25 @@ async fn api_methods_reach_the_session() {
     // The other model has no reasoning, so switching to it turns thinking off.
     assert_eq!(h.session.thinking_level().as_str(), "off");
     assert_eq!(h.session.model().map(|model| model.id), Some("other".to_string()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctx_model_stays_the_same_object_until_it_changes() {
+    let source = r#"export default function (pi) {
+	pi.registerCommand("models", { handler: async (_args, ctx) => {
+		const first = ctx.model;
+		const same = ctx.model === first;
+		const chosen = ctx.modelRegistry.find("local", "other");
+		const selected = await pi.setModel(chosen);
+		ctx.ui.notify(`${same} ${selected} ${ctx.model === chosen} ${ctx.model !== first} ${ctx.model.id}`);
+	} });
+}
+"#;
+    let h =
+        harness(Setup { files: vec![("models.ts", source.into())], load: vec!["models.ts"], ..Setup::default() }).await;
+    h.session.prompt("/models", Vec::new()).await.unwrap();
+    assert_eq!(h.errors(), Vec::<String>::new());
+    assert_eq!(h.ui.calls(), ["notify(info): true true true true other"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -218,6 +238,48 @@ async fn completions_shortcuts_and_renderers_come_from_the_registry() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn renderers_receive_host_key_hints() {
+    let extension = r#"import { Text } from "@earendil-works/pi-tui";
+export default function (pi) {
+	const plain = (text) => text.replace(/\x1b\[[0-9;]*m/g, "");
+	const hints = ({ keyText, keyHint }) =>
+		new Text(`${keyText("app.tools.expand")}|${plain(keyHint("app.tools.expand", "to expand"))}`, 0, 0);
+	pi.registerMessageRenderer("hints", (_message, options) => hints(options));
+	pi.registerEntryRenderer("hints", (_entry, options) => hints(options));
+	pi.registerTool({
+		name: "hints",
+		label: "Hints",
+		description: "Shows key hints",
+		parameters: { type: "object", properties: {} },
+		execute: async () => ({ content: [] }),
+		renderCall: (_args, _theme, context) => hints(context),
+		renderResult: (_result, _options, _theme, context) => hints(context),
+	});
+}
+"#;
+    let h = harness(Setup { files: vec![("hints.ts", extension.into())], load: vec!["hints.ts"], ..Setup::default() })
+        .await;
+    let runner = h.runner.clone();
+    let rendered = tokio::task::spawn_blocking(move || {
+        let request = pi_coding_agent::extensions::ToolRenderRequest {
+            tool_call_id: "call-1".into(),
+            output_pad: 1,
+            ..Default::default()
+        };
+        [
+            runner.render_message("hints", &json!({"customType": "hints"}), false, 1),
+            runner.render_entry(&json!({"customType": "hints"}), false).unwrap(),
+            runner.render_tool_call("hints", &request),
+            runner.render_tool_result("hints", &json!({"content": []}), &request),
+        ]
+        .map(|component| component.expect("rendered").render(40)[0].trim_end().to_string())
+    })
+    .await
+    .unwrap();
+    assert_eq!(rendered, ["ctrl+o|ctrl+o to expand"; 4]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn messages_from_extensions_trigger_turns_or_wait_for_the_next_one() {
     let source = r#"export default function (pi) {
 	pi.registerCommand("note", { handler: async () => {
@@ -257,4 +319,44 @@ async fn messages_from_extensions_trigger_turns_or_wait_for_the_next_one() {
     assert_eq!(h.last_prompt(), "question from extension");
     let seen = h.entries().into_iter().find(|entry| entry["customType"] == "seen").expect("input event");
     assert_eq!(seen["data"]["text"], "question from extension");
+}
+
+// Usage an extension records with pi.appendUsage() must count in the session's totals. appendUsage only
+// writes the entry; the counting happens in the stats and breakdown code, which must not filter by `kind`.
+#[tokio::test(flavor = "multi_thread")]
+async fn counts_extension_usage_of_any_kind_in_session_stats_and_the_per_model_breakdown() {
+    let source = r#"export default function (pi) {
+	pi.registerCommand("subagent", { handler: async () => {
+		pi.appendUsage({
+			kind: "subagent",
+			provider: "subagent-provider",
+			model: "subagent-model",
+			usage: { input: 10, output: 20, cacheRead: 30, cacheWrite: 40, totalTokens: 100,
+				cost: { input: 0.1, output: 0.2, cacheRead: 0.3, cacheWrite: 0.4, total: 1 } },
+		});
+	} });
+}
+"#;
+    let h = harness(Setup {
+        files: vec![("usage.ts", source.into())],
+        load: vec!["usage.ts"],
+        responses: vec![FauxResponse::text("one")],
+        ..Setup::default()
+    })
+    .await;
+    h.session.prompt("one", Vec::new()).await.unwrap();
+    let before = h.session.session_stats().stats;
+    h.session.prompt("/subagent", Vec::new()).await.unwrap();
+    assert_eq!(h.errors(), Vec::<String>::new());
+    let after = h.session.session_stats().stats;
+
+    assert_eq!(after.tokens.input, before.tokens.input + 10);
+    assert_eq!(after.tokens.output, before.tokens.output + 20);
+    assert!((after.cost - (before.cost + 1.0)).abs() < 1e-9, "{} then {}", before.cost, after.cost);
+    let breakdown = usage_cost_breakdown(h.session.session_manager().entries());
+    let subagent = UsageCostBreakdownEntry { key: "subagent-provider/subagent-model".into(), cost: 1.0, tokens: 100 };
+    assert!(breakdown.contains(&subagent), "{breakdown:?}");
+    let appended = h.events_of("entry_appended");
+    let entry = appended.iter().map(|event| &event["entry"]).find(|entry| entry["type"] == "usage").unwrap();
+    assert_eq!((entry["kind"].as_str(), entry.get("note")), (Some("subagent"), None));
 }

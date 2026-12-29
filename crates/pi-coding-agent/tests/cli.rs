@@ -6,6 +6,26 @@ use serde_json::{Value, json};
 
 use cli_support::{events, mock_server, pi, pi_async, setup, sse, text_body, tool_call_body, write_settings};
 
+#[test]
+fn version_reports_upstream_pi_unless_disabled() {
+    let root = tempfile::tempdir().unwrap();
+    for (flag, value, expected) in [
+        ("--version", None, pi_ai::UPSTREAM_PI_VERSION),
+        ("-v", None, pi_ai::UPSTREAM_PI_VERSION),
+        ("--version", Some("1"), pi_ai::UPSTREAM_PI_VERSION),
+        ("--version", Some("0"), env!("CARGO_PKG_VERSION")),
+    ] {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_pi"));
+        cli_support::isolate(&mut cmd, root.path()).env_remove("PI_REPORT_UPSTREAM_VERSION");
+        if let Some(value) = value {
+            cmd.env("PI_REPORT_UPSTREAM_VERSION", value);
+        }
+        let output = cmd.arg(flag).output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), format!("{expected}\n"));
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn print_mode_runs_tools_and_saves_the_session() {
     let root = tempfile::tempdir().unwrap();
@@ -143,6 +163,39 @@ fn rejects_unknown_flags_and_lists_models() {
     let lines: Vec<&str> = stdout.lines().collect();
     assert!(lines[0].starts_with("provider  model") && lines[0].contains("max-out"), "{stdout}");
     assert!(lines[1].starts_with("mock      mock-model  100K"), "{stdout}");
+}
+
+#[test]
+fn agent_dir_flag_overrides_the_variable_in_any_position() {
+    let root = tempfile::tempdir().unwrap();
+    setup(root.path(), "http://127.0.0.1:9/v1");
+    let other = root.path().join("other-agent");
+    std::fs::create_dir_all(&other).unwrap();
+    let run = |args: &[&str]| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_pi"));
+        cli_support::isolate(&mut command, root.path());
+        let output = command
+            .env("PI_CODING_AGENT_DIR", &other)
+            .args(args)
+            .current_dir(root.path().join("work"))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        (output.status.code(), String::from_utf8_lossy(&output.stdout).into_owned(), output.stderr)
+    };
+    let (_, stdout, _) = run(&["--list-models", "mock"]);
+    assert!(!stdout.contains("mock-model"), "the variable's directory has no models.json: {stdout}");
+    for args in [
+        &["--agent-dir", "../agent", "--list-models", "mock"][..],
+        &["--list-models", "mock", "--agent-dir", "../agent"],
+    ] {
+        let (code, stdout, stderr) = run(args);
+        assert_eq!(code, Some(0), "{}", String::from_utf8_lossy(&stderr));
+        assert!(stdout.contains("mock-model"), "{args:?}: {stdout}");
+    }
+    let (code, _, stderr) = run(&["--list-models", "--agent-dir"]);
+    assert_eq!(code, Some(1));
+    assert_eq!(String::from_utf8_lossy(&stderr).trim(), "Error: --agent-dir requires a directory");
 }
 
 #[test]
@@ -287,6 +340,28 @@ async fn print_mode_runs_the_turn_an_extension_command_sends() {
     let requests = requests.lock().unwrap().clone();
     assert_eq!(requests.len(), 1);
     assert!(requests[0]["messages"].to_string().contains("Reply with one word: hi"));
+}
+
+// Upstream `setupCli` silences process warnings, so loading `node:sqlite` prints nothing (#395).
+#[tokio::test(flavor = "multi_thread")]
+async fn print_mode_keeps_extension_process_warnings_off_stderr() {
+    let root = tempfile::tempdir().unwrap();
+    let (url, _requests) = mock_server(vec![text_body("hi")]).await;
+    setup(root.path(), &url);
+    let source = r#"import { DatabaseSync } from "node:sqlite";
+export default function (pi) {
+	new DatabaseSync(":memory:").exec("create table t(x)");
+	process.emitWarning("from the extension", "DeprecationWarning");
+}
+"#;
+    std::fs::write(root.path().join("sqlite.ts"), source).unwrap();
+    let extension = root.path().join("sqlite.ts").display().to_string();
+    let args = ["-e", &extension, "--model", "mock/mock-model", "--no-session", "-p", "Hi"];
+    let output = pi_async(root.path(), &args).await;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "stderr: {stderr}");
+    assert!(!stderr.contains("Warning"), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "hi");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -448,4 +523,76 @@ fn spawned_pi_does_not_inherit_provider_credentials() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{stdout}{}", String::from_utf8_lossy(&output.stderr));
     assert!(stdout.contains("test cli::isolation_probe ... ok"), "the probe ran: {stdout}");
+}
+
+/// A hosted persistent run is a background response that a closed connection does not stop, so
+/// Ctrl+C aborts the run, cancels the response on the server, and exits 130.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn print_mode_ctrl_c_cancels_a_background_persistent_response() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let paths: Arc<Mutex<Vec<String>>> = Arc::default();
+    let seen = paths.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else { return };
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut buffer = vec![0u8; 65536];
+                let read = socket.read(&mut buffer).await.unwrap_or_default();
+                let head = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                seen.lock().unwrap().push(path.clone());
+                if path.ends_with("/cancel") {
+                    let body = r#"{"status":"cancelled"}"#;
+                    let reply =
+                        format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                    return;
+                }
+                let created = r#"{"type":"response.created","sequence_number":0,"response":{"id":"resp_bg","status":"queued","background":true}}"#;
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                let _ =
+                    socket.write_all(format!("{head}event: response.created\ndata: {created}\n\n").as_bytes()).await;
+                tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            });
+        }
+    });
+    let root = tempfile::tempdir().unwrap();
+    setup(root.path(), &url);
+    let models = json!({"providers": {"hosted": {"baseUrl": url, "api": "openai-responses", "apiKey": "sk-test",
+        "models": [{"id": "gpt-6.3-astra", "reasoning": true, "contextWindow": 100000, "maxTokens": 4000,
+            "thinkingLevelMap": {"persistent": "persistent"}}]}}});
+    std::fs::write(root.path().join("agent/models.json"), models.to_string()).unwrap();
+    cli_support::assert_models_file_loads(&root.path().join("agent/models.json"));
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_pi"));
+    cli_support::isolate(command.as_std_mut(), root.path());
+    let mut child = command
+        .args(["--model", "hosted/gpt-6.3-astra", "--thinking", "persistent", "--no-session", "-p", "Work on it"])
+        .current_dir(root.path().join("work"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while !paths.lock().unwrap().iter().any(|path| path == "/responses") {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the persistent request started");
+    // The stream is open once `response.created` arrived; give the client a moment to read it.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let pid = child.id().unwrap().to_string();
+    assert!(tokio::process::Command::new("kill").args(["-INT", &pid]).status().await.unwrap().success());
+    let status = tokio::time::timeout(std::time::Duration::from_secs(30), child.wait()).await.unwrap().unwrap();
+    assert_eq!(status.code(), Some(130));
+    let paths = paths.lock().unwrap().clone();
+    assert_eq!(paths, ["/responses", "/responses/resp_bg/cancel"]);
 }

@@ -14,7 +14,10 @@ use pi_tui::{
 };
 
 use super::RenderOptions;
+use super::fullscreen_chat::RowCache;
+use super::user_frame::UserFrame;
 use crate::extension_ui::ChatStyle;
+use crate::interactive::message_patches::PatchedMessage;
 use crate::markdown_transform::{MarkdownMessageType, MessageMeta, create_markdown_transform};
 use crate::theme::{ThemeBg, ThemeColor, theme};
 
@@ -109,8 +112,14 @@ fn fg_style(color: ThemeColor) -> pi_tui::components::StyleFn {
 /// A user message: Markdown on the user message background.
 pub struct UserMessageComponent {
     markdown: Markdown,
+    meta: Option<MessageMeta>,
+    patch: Option<PatchedMessage>,
     pad: usize,
     style: ChatStyle,
+    /// The prefixed lines marked as one OSC 133 zone, and whether they carry the prefix.
+    zone: ChunkMemo,
+    zone_prefixed: bool,
+    pub(super) row_cache: RowCache,
 }
 
 impl UserMessageComponent {
@@ -132,32 +141,96 @@ impl UserMessageComponent {
                 MarkdownMessageType::User,
                 false,
                 options.transformers.clone(),
-                meta,
+                meta.clone(),
             )),
             ..MarkdownOptions::default()
         };
-        let markdown =
+        let mut markdown =
             Markdown::new(text, options.output_pad, 1, options.markdown_theme.clone(), Some(style), markdown_options);
-        Self { markdown, pad: options.output_pad, style: options.chat_style.clone() }
+        if options.chat_style.user_message_style.is_some() {
+            markdown.set_padding(0, 0);
+        }
+        Self {
+            markdown,
+            meta,
+            patch: None,
+            pad: options.output_pad,
+            style: options.chat_style.clone(),
+            zone: ChunkMemo::default(),
+            zone_prefixed: false,
+            row_cache: RowCache::default(),
+        }
+    }
+
+    pub(in crate::interactive) fn extension_row(&self) -> serde_json::Value {
+        serde_json::json!({
+            "kind": "user", "text": self.markdown.text(), "pad": self.pad,
+            "messageId": self.meta.as_ref().map(|m| &m.id), "timestamp": self.meta.as_ref().map(|m| &m.timestamp)
+        })
+    }
+
+    pub(in crate::interactive) fn set_patch(&mut self, patch: Option<PatchedMessage>) {
+        self.patch = patch;
+        self.row_cache.clear();
     }
 
     pub fn set_chat_style(&mut self, style: ChatStyle) {
+        if style.user_message_style.is_some() {
+            self.markdown.set_padding(0, 0);
+        } else {
+            self.markdown.set_padding(self.pad, 1);
+        }
         self.style = style;
-        self.markdown.invalidate();
+        self.invalidate();
     }
 }
 
 impl Component for UserMessageComponent {
     fn render(&mut self, width: usize) -> Vec<String> {
-        let prefix = self.style.user_prefix.as_deref().unwrap_or_default();
-        let prefix_width = pi_tui::visible_width(prefix);
-        if prefix.is_empty() || width <= prefix_width + self.pad + 1 {
-            return mark_zone(self.markdown.render(width));
+        let mut chunks = Vec::new();
+        self.render_chunks(width, &mut chunks);
+        flatten_chunks(chunks)
+    }
+
+    fn render_chunks(&mut self, width: usize, out: &mut LineChunks) {
+        if let Some(patch) = &mut self.patch
+            && let Some(lines) = patch.render(
+                width,
+                self.meta.as_ref(),
+                || serde_json::json!({"text": self.markdown.text(), "pad": self.pad}),
+            )
+        {
+            out.push(lines);
+            return;
         }
-        mark_zone(prefix_lines(self.markdown.render(width - prefix_width), prefix, self.pad))
+        let prefix = self.style.user_prefix.as_deref().unwrap_or_default();
+        if let Some(style) = self.style.user_message_style {
+            let frame = UserFrame::new(style, width, prefix);
+            let lines = frame.decorate(self.markdown.render(frame.content_width()));
+            out.push(Rc::new(mark_zone(lines)));
+            return;
+        }
+        let prefix_width = pi_tui::visible_width(prefix);
+        let prefixed = !prefix.is_empty() && width > prefix_width + self.pad + 1;
+        if prefixed != self.zone_prefixed {
+            self.zone.clear();
+            self.zone_prefixed = prefixed;
+        }
+        let mut child = Vec::with_capacity(1);
+        self.markdown.render_chunks(if prefixed { width - prefix_width } else { width }, &mut child);
+        let pad = self.pad;
+        out.push(self.zone.get(child, |chunks| {
+            let lines = flatten_chunks(chunks.to_vec());
+            mark_zone(if prefixed { prefix_lines(lines, prefix, pad) } else { lines })
+        }));
     }
 
     fn invalidate(&mut self) {
+        self.row_cache.clear();
+        if let Some(patch) = &mut self.patch {
+            patch.invalidate();
+        }
+        self.zone.clear();
         self.markdown.invalidate();
     }
 }
@@ -165,6 +238,7 @@ impl Component for UserMessageComponent {
 /// A complete or streaming assistant message. Clicking a thinking block toggles it.
 pub struct AssistantMessageComponent {
     content: Container,
+    patch: Option<PatchedMessage>,
     options: RenderOptions,
     hide_thinking_block: bool,
     hidden_thinking_label: String,
@@ -178,6 +252,7 @@ pub struct AssistantMessageComponent {
     thinking_runs: usize,
     /// A thinking run clicked during mouse dispatch, applied once dispatch returns.
     pending_toggle: Rc<Cell<Option<(usize, bool)>>>,
+    pub(super) row_cache: RowCache,
     /// The content lines marked as one OSC 133 zone.
     zone: ChunkMemo,
 }
@@ -202,6 +277,7 @@ impl AssistantMessageComponent {
     ) -> Self {
         let mut component = Self {
             content: Container::new(),
+            patch: None,
             options,
             hide_thinking_block,
             hidden_thinking_label: hidden_thinking_label.to_string(),
@@ -213,12 +289,18 @@ impl AssistantMessageComponent {
             overrides: HashMap::new(),
             thinking_runs: 0,
             pending_toggle: Rc::default(),
+            row_cache: RowCache::default(),
             zone: ChunkMemo::default(),
         };
         if let Some(message) = message {
             component.update_content(message, false);
         }
         component
+    }
+
+    pub(in crate::interactive) fn set_patch(&mut self, patch: Option<PatchedMessage>) {
+        self.patch = patch;
+        self.row_cache.clear();
     }
 
     /// The thinking toggle; showing also opens the runs that collapsed thinking closed.
@@ -245,6 +327,14 @@ impl AssistantMessageComponent {
     pub fn set_output_pad(&mut self, padding: usize) {
         self.options.output_pad = padding;
         self.rebuild();
+    }
+
+    pub(in crate::interactive) fn extension_row(&self) -> serde_json::Value {
+        serde_json::json!({
+            "kind": "assistant", "displayText": self.display_text, "message": self.last_message, "streaming": self.is_streaming,
+            "hide": self.hide_thinking_block, "label": self.hidden_thinking_label, "pad": self.options.output_pad,
+            "messageId": self.meta.as_ref().map(|m| &m.id), "timestamp": self.meta.as_ref().map(|m| &m.timestamp)
+        })
     }
 
     /// The message last drawn.
@@ -275,6 +365,10 @@ impl AssistantMessageComponent {
     }
 
     pub fn update_content(&mut self, message: &AssistantMessage, is_streaming: bool) {
+        self.row_cache.clear();
+        if let Some(patch) = &mut self.patch {
+            patch.invalidate();
+        }
         self.is_streaming = is_streaming;
         self.content.clear();
         // Spacers go in right before the next visible block: one before the first, and one after
@@ -396,6 +490,23 @@ impl Component for AssistantMessageComponent {
     }
 
     fn render_chunks(&mut self, width: usize, out: &mut LineChunks) {
+        if let Some(patch) = &mut self.patch
+            && self.thinking_runs > 0
+            && self.overrides.is_empty()
+            && self.display_text.is_none()
+            && !self.hide_thinking_block
+            && !self.options.chat_style.collapse_thinking
+            && let Some(message) = &self.last_message
+            && let Some(lines) = patch.render(width, self.meta.as_ref(), || {
+                serde_json::json!({
+                    "message": message, "streaming": self.is_streaming,
+                    "label": self.hidden_thinking_label, "pad": self.options.output_pad,
+                })
+            })
+        {
+            out.push(lines);
+            return;
+        }
         if self.has_tool_calls {
             return self.content.render_chunks(width, out);
         }

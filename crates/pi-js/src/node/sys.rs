@@ -69,9 +69,13 @@ mod imp {
     }
 
     fn reset_errno() {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(target_os = "linux")]
         unsafe {
             *libc::__errno_location() = 0;
+        }
+        #[cfg(target_os = "android")]
+        unsafe {
+            *libc::__errno() = 0;
         }
         #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
         unsafe {
@@ -110,6 +114,62 @@ mod imp {
             return Err(io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    /// libuv's `uv_kill`: `kill(2)` with a signal name such as `TERM`, or a number such as `0`.
+    pub(crate) fn kill(pid: i32, signal: &str) -> Result<(), &'static str> {
+        let number = signal.parse().ok().or_else(|| signal_number(signal)).ok_or("EINVAL")?;
+        if unsafe { libc::kill(pid, number) } == 0 {
+            return Ok(());
+        }
+        Err(match io::Error::last_os_error().raw_os_error() {
+            Some(libc::EPERM) => "EPERM",
+            Some(libc::EINVAL) => "EINVAL",
+            _ => "ESRCH",
+        })
+    }
+
+    fn signal_number(name: &str) -> Option<libc::c_int> {
+        Some(match name {
+            "HUP" => libc::SIGHUP,
+            "INT" => libc::SIGINT,
+            "QUIT" => libc::SIGQUIT,
+            "ILL" => libc::SIGILL,
+            "TRAP" => libc::SIGTRAP,
+            "ABRT" | "IOT" => libc::SIGABRT,
+            "BUS" => libc::SIGBUS,
+            "FPE" => libc::SIGFPE,
+            "KILL" => libc::SIGKILL,
+            "USR1" => libc::SIGUSR1,
+            "SEGV" => libc::SIGSEGV,
+            "USR2" => libc::SIGUSR2,
+            "PIPE" => libc::SIGPIPE,
+            "ALRM" => libc::SIGALRM,
+            "TERM" => libc::SIGTERM,
+            "CHLD" => libc::SIGCHLD,
+            "CONT" => libc::SIGCONT,
+            "STOP" => libc::SIGSTOP,
+            "TSTP" => libc::SIGTSTP,
+            "TTIN" => libc::SIGTTIN,
+            "TTOU" => libc::SIGTTOU,
+            "URG" => libc::SIGURG,
+            "XCPU" => libc::SIGXCPU,
+            "XFSZ" => libc::SIGXFSZ,
+            "VTALRM" => libc::SIGVTALRM,
+            "PROF" => libc::SIGPROF,
+            "WINCH" => libc::SIGWINCH,
+            "IO" => libc::SIGIO,
+            "SYS" => libc::SIGSYS,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            "POLL" => libc::SIGIO,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            "STKFLT" => libc::SIGSTKFLT,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            "PWR" => libc::SIGPWR,
+            #[cfg(target_vendor = "apple")]
+            "INFO" => libc::SIGINFO,
+            _ => return None,
+        })
     }
 
     unsafe fn ip_of(address: *const libc::sockaddr) -> Option<(IpAddr, u32)> {
@@ -433,61 +493,13 @@ pub(crate) fn network_interfaces() -> io::Result<Vec<InterfaceAddress>> {
     imp::network_interfaces()
 }
 
-/// `process.kill` on Windows, or the Node error code it fails with.
-#[cfg(windows)]
+/// `process.kill`, or the Node error code it fails with.
 pub(crate) fn kill(pid: i32, signal: &str) -> Result<(), &'static str> {
     imp::kill(pid, signal)
 }
 
 pub(crate) fn set_raw_mode(raw: bool) -> io::Result<()> {
     imp::set_raw_mode(raw)
-}
-
-/// `getnameinfo` with `NI_NAMEREQD`: the host name and service for an address, or the
-/// resolver's error as a Node code (`ENOTFOUND` or `EAI_AGAIN`).
-pub(crate) fn name_info(address: std::net::SocketAddr) -> Result<(String, String), &'static str> {
-    let raw = socket2::SockAddr::from(address);
-    let mut host = [0u8; 1025];
-    let mut service = [0u8; 32];
-    #[cfg(unix)]
-    // SAFETY: the address pointer and length come from one SockAddr, and each buffer's length is passed with it.
-    let code = unsafe {
-        libc::getnameinfo(
-            raw.as_ptr().cast(),
-            raw.len(),
-            host.as_mut_ptr().cast(),
-            host.len() as _,
-            service.as_mut_ptr().cast(),
-            service.len() as _,
-            libc::NI_NAMEREQD,
-        )
-    };
-    #[cfg(windows)]
-    // SAFETY: as above; std's networking has already started Winsock for the lookup before this.
-    let code = unsafe {
-        use windows_sys::Win32::Networking::WinSock::{NI_NAMEREQD, getnameinfo};
-        getnameinfo(
-            raw.as_ptr().cast(),
-            raw.len(),
-            host.as_mut_ptr(),
-            host.len() as u32,
-            service.as_mut_ptr(),
-            service.len() as u32,
-            NI_NAMEREQD as i32,
-        )
-    };
-    #[cfg(unix)]
-    let again = libc::EAI_AGAIN;
-    #[cfg(windows)]
-    let again = windows_sys::Win32::Networking::WinSock::WSATRY_AGAIN;
-    match code {
-        0 => {}
-        code if code == again => return Err("EAI_AGAIN"),
-        _ => return Err("ENOTFOUND"),
-    }
-    let text =
-        |bytes: &[u8]| String::from_utf8_lossy(bytes.split(|byte| *byte == 0).next().unwrap_or(&[])).into_owned();
-    Ok((text(&host), text(&service)))
 }
 
 /// Dissolve a UDP socket's default peer by connecting it to an `AF_UNSPEC` address, as libuv does.

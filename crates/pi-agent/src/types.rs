@@ -14,6 +14,10 @@ use crate::tool_model::{
     ToolAnnotations, ToolExposure, ToolLoadout, ToolLoadoutChanges, ToolNamespace, ToolReach, ToolReplay,
 };
 
+fn serialize_shared<S: serde::Serializer>(message: &Arc<Message>, serializer: S) -> Result<S::Ok, S::Error> {
+    message.as_ref().serialize(serializer)
+}
+
 /// Result of one tool execution.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -137,7 +141,8 @@ pub trait AgentTool: AsAnyTool + Send + Sync {
     }
 
     /// For tools that reach other tools: which ones a call with `input` may reach. `None` for tools
-    /// that do not reach other tools.
+    /// that do not reach other tools. A tool that waits for pending namespaces itself, as `codemode`
+    /// does, returns no words.
     fn reaches_tools(&self, _input: &Value) -> Option<ToolReach> {
         None
     }
@@ -181,6 +186,14 @@ pub trait AgentTool: AsAnyTool + Send + Sync {
     /// Adjust how the loadout is presented while this tool is active, for example to list
     /// the callable tools in its own description. Called whenever the active tools change.
     fn prepare_loadout(&self, _loadout: &ToolLoadout) -> Option<ToolLoadoutChanges> {
+        None
+    }
+
+    /// The error text of the model's call of a tool the turn does not have, instead of `Tool <name> not found`,
+    /// while this tool is active: where to reach a tool only other tools may call. `None` for a tool it knows nothing
+    /// about; the first active tool with an answer wins. Called at the call, with the loadout as it is then, so a tool
+    /// in `loadout.declared` (activated during the turn) should get `None`.
+    fn direct_call_error(&self, _name: &str, _loadout: &ToolLoadout) -> Option<String> {
         None
     }
 
@@ -238,8 +251,10 @@ pub enum AgentEvent {
     MessageStart {
         message: Message,
     },
+    /// `message` is the event's partial, shared: neither copies the message so far.
     MessageUpdate {
-        message: Message,
+        #[serde(serialize_with = "serialize_shared")]
+        message: Arc<Message>,
         assistant_message_event: AssistantMessageEvent,
     },
     MessageEnd {

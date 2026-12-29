@@ -83,48 +83,53 @@ impl ToolCalls {
             self.by_id.insert(id.to_string(), slot);
         }
         let content_index = self.tools[slot].content_index;
-        let block_name = match tool_call(builder, content_index) {
-            Some(block) => {
-                if let (true, Some(id)) = (block.id.is_empty(), id) {
-                    block.id = id.to_string();
-                }
-                if let (true, Some(name)) = (block.name.is_empty(), name) {
-                    block.name = name.to_string();
-                }
-                block.name.clone()
+        // Many proxies repeat the name and ID. Only a real edit starts a new replay run.
+        if let ContentBlock::ToolCall(block) = &builder.message().content[content_index]
+            && ((block.id.is_empty() && id.is_some()) || (block.name.is_empty() && name.is_some()))
+            && let Some(block) = tool_call(builder, content_index)
+        {
+            if let (true, Some(id)) = (block.id.is_empty(), id) {
+                block.id = id.to_string();
             }
-            None => String::new(),
-        };
+            if let (true, Some(name)) = (block.name.is_empty(), name) {
+                block.name = name.to_string();
+            }
+        }
         if custom_only && !matches!(self.tools[slot].input, ToolInput::Custom(_)) {
-            let custom = self.custom_for(&block_name);
+            let ContentBlock::ToolCall(block) = &builder.message().content[content_index] else { return Ok(()) };
+            let custom = self.custom_for(&block.name);
             if let Some(block) = tool_call(builder, content_index) {
                 block.arguments = JsonObject::from_iter([(custom.property.clone(), json!(""))]);
             }
             self.tools[slot].input = ToolInput::Custom(custom);
         }
-        let delta = self.apply_input(builder, slot, call)?;
-        let partial = builder.message().clone();
+        let non_empty = |pointer: &str| call.pointer(pointer).and_then(Value::as_str).filter(|text| !text.is_empty());
+        let delta = match &mut self.tools[slot].input {
+            ToolInput::Json(arguments) => {
+                builder.append_tool_json(
+                    content_index,
+                    arguments,
+                    non_empty("/function/arguments").unwrap_or_default(),
+                );
+                return Ok(());
+            }
+            ToolInput::Custom(custom) => {
+                let input = non_empty("/custom/input");
+                let is_call = matches!(builder.message().content.get(content_index), Some(ContentBlock::ToolCall(_)));
+                match input.filter(|_| is_call) {
+                    Some(input) => {
+                        let delta = append_grammar_tool_input_json_delta(&mut custom.buffer, &custom.property, input)?;
+                        // The input grows by exactly this piece: extend it rather than copy it.
+                        builder.append_tool_string(content_index, &custom.property, input, delta.unwrap_or_default());
+                        return Ok(());
+                    }
+                    None => String::new(),
+                }
+            }
+        };
+        let partial = builder.message().clone().into();
         sender.push(AssistantMessageEvent::ToolcallDelta { content_index, delta, partial });
         Ok(())
-    }
-
-    /// Append function arguments or grammar input; returns the delta to report.
-    fn apply_input(&mut self, builder: &mut MessageBuilder, slot: usize, call: &Value) -> Result<String, String> {
-        let tool = &mut self.tools[slot];
-        let non_empty = |pointer: &str| call.pointer(pointer).and_then(Value::as_str).filter(|text| !text.is_empty());
-        let Some(block) = tool_call(builder, tool.content_index) else { return Ok(String::new()) };
-        match (&mut tool.input, non_empty("/function/arguments"), non_empty("/custom/input")) {
-            (ToolInput::Json(arguments), Some(delta), _) => {
-                block.arguments = arguments.append(delta).clone();
-                Ok(delta.to_string())
-            }
-            (ToolInput::Custom(custom), _, Some(input)) => {
-                let delta = append_grammar_tool_input_json_delta(&mut custom.buffer, &custom.property, input)?;
-                block.arguments = JsonObject::from_iter([(custom.property.clone(), json!(custom.buffer.input))]);
-                Ok(delta.unwrap_or_default())
-            }
-            _ => Ok(String::new()),
-        }
     }
 
     fn start(
@@ -161,7 +166,7 @@ impl ToolCalls {
         if let Some(id) = id {
             self.by_id.insert(id.to_string(), slot);
         }
-        sender.push(AssistantMessageEvent::ToolcallStart { content_index, partial: builder.message().clone() });
+        sender.push(AssistantMessageEvent::ToolcallStart { content_index, partial: builder.message().clone().into() });
         slot
     }
 
@@ -180,14 +185,14 @@ impl ToolCalls {
                 let delta = close_grammar_tool_input_json(&mut custom.buffer, &custom.property, None)?;
                 block.arguments = JsonObject::from_iter([(custom.property.clone(), json!(custom.buffer.input))]);
                 if let Some(delta) = delta {
-                    let partial = builder.message().clone();
+                    let partial = builder.message().clone().into();
                     sender.push(AssistantMessageEvent::ToolcallDelta { content_index, delta, partial });
                 }
             }
             ToolInput::Json(arguments) => (block.arguments, block.arguments_error) = arguments.finish(),
         }
-        let partial = builder.message().clone();
-        let ContentBlock::ToolCall(tool_call) = partial.content[content_index].clone() else { return Ok(()) };
+        let ContentBlock::ToolCall(tool_call) = builder.message().content[content_index].clone() else { return Ok(()) };
+        let partial = builder.message().clone().into();
         sender.push(AssistantMessageEvent::ToolcallEnd { content_index, tool_call, partial });
         Ok(())
     }

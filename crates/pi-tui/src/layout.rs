@@ -19,8 +19,13 @@ use crate::layout_node::{LayoutNode, LayoutViewport, StackAlign, StackDirection,
 use crate::line_chunks::ChunkedLines;
 use crate::utils::visible_width;
 
-pub(crate) static OSC133_ZONE_PREFIX: LazyLock<Regex> =
+static OSC133_ZONE_PREFIX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:\x1b\]133;[ABC](?:\x07|\x1b\\))+").expect("valid regex"));
+
+/// Strip fullscreen navigation markers because OSC 133;A clears the terminal's program status.
+pub(crate) fn strip_osc133_zones(line: &str) -> &str {
+    OSC133_ZONE_PREFIX.find(line).map_or(line, |markers| &line[markers.end()..])
+}
 
 /// A rectangle in terminal cells. Coordinates may be negative for scrolled-out content.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -227,11 +232,18 @@ fn layout_component(
                 })
                 .collect();
             let widths = allocate_stack_sizes(&entries, &intrinsic, Some(safe_width as usize), stack.gap);
-            let heights: Vec<i64> = entries
-                .iter()
-                .zip(&widths)
-                .map(|(entry, &w)| context.measure_height(&entry.component, (w as i64).max(1)))
-                .collect();
+            // With a height, Stretch children fill it and the measured heights are unused. Without
+            // one (an HStack inside a ScrollView) the allocated height comes from them.
+            let stretch_heights = stack.align == StackAlign::Stretch && height.is_some();
+            let heights: Vec<i64> = if stretch_heights {
+                vec![0; entries.len()]
+            } else {
+                entries
+                    .iter()
+                    .zip(&widths)
+                    .map(|(entry, &w)| context.measure_height(&entry.component, (w as i64).max(1)))
+                    .collect()
+            };
             let allocated = height.map_or_else(|| heights.iter().copied().max().unwrap_or(0), |h| h.max(0));
             let rect = LayoutRect { x, y, width: safe_width, height: allocated };
             let mut layout_box = leaf_box(component, rect, intersect(clip, rect));

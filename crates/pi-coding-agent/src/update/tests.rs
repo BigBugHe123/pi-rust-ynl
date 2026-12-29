@@ -67,6 +67,8 @@ fn options(server: &TestServer, executable: &Path, current: &str) -> SelfUpdateO
         cargo_home: Some(executable.parent().unwrap().join("cargo")),
         home: executable.parent().unwrap().to_path_buf(),
         cancel: CancellationToken::new(),
+        configured_command: None,
+        version_path: None,
     }
 }
 
@@ -206,6 +208,38 @@ fn binaries_come_out_of_zip_and_tar_archives() {
     assert!(extract_binary(&gz.finish().unwrap(), ArchiveKind::TarGz, "pi").is_err());
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_update_waits_for_a_reader_to_release_the_executable() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let executable = installed(dir.path());
+    let reader = std::fs::File::options().read(true).share_mode(0).open(&executable).unwrap();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        drop(reader);
+    });
+    let quarantined = replace_by_quarantine(&executable, b"fresh").unwrap();
+    release.join().unwrap();
+    assert_eq!(std::fs::read(&executable).unwrap(), b"fresh");
+    assert_eq!(std::fs::read(quarantined).unwrap(), b"old binary");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_update_preserves_the_executable_when_it_stays_busy() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let executable = installed(dir.path());
+    let reader = std::fs::File::options().read(true).share_mode(0).open(&executable).unwrap();
+    let error = replace_by_quarantine(&executable, b"fresh").unwrap_err();
+    drop(reader);
+    assert!(error.to_string().contains("os error 32"), "{error}");
+    assert_eq!(std::fs::read(&executable).unwrap(), b"old binary");
+}
+
 #[test]
 fn windows_style_replacement_moves_the_running_binary_aside() {
     let dir = tempfile::tempdir().unwrap();
@@ -222,4 +256,61 @@ fn windows_style_replacement_moves_the_running_binary_aside() {
     replace_by_rename(&executable, b"renamed").unwrap();
     assert_eq!(std::fs::read(&executable).unwrap(), b"renamed");
     assert_eq!(detect_install_method(&executable, None, dir.path()), InstallMethod::Release);
+}
+
+fn strings(values: &[&str]) -> Vec<String> {
+    values.iter().map(|value| value.to_string()).collect()
+}
+
+#[test]
+fn prefers_pi_self_update_command_over_the_setting_and_splits_it_on_whitespace() {
+    let setting = strings(&["mise", "upgrade"]);
+    assert_eq!(
+        configured_self_update_argv(Some("  nub   upgrade {installSpec} "), Some(&setting)),
+        Some(strings(&["nub", "upgrade", "{installSpec}"]))
+    );
+}
+
+#[test]
+fn uses_the_setting_when_pi_self_update_command_is_unset_or_blank() {
+    let setting = strings(&["mise", "upgrade", "npm:{packageName}"]);
+    assert_eq!(configured_self_update_argv(Some(" "), Some(&setting)), Some(setting.clone()));
+    assert_eq!(configured_self_update_argv(None, Some(&setting)), Some(setting));
+    assert_eq!(configured_self_update_argv(Some(" "), Some(&[])), None);
+    assert_eq!(configured_self_update_argv(Some(" "), None), None);
+}
+
+#[test]
+fn fills_placeholders_in_every_argument() {
+    let argv = strings(&[
+        "wrapper",
+        "install",
+        "{installSpec}",
+        "--name={packageName}",
+        "--version",
+        "{version}",
+        "{unknown}",
+    ]);
+    let command = make_configured_self_update_command(&argv, "@earendil-works/pi-coding-agent", "1.2.3");
+    assert_eq!(
+        command,
+        SelfUpdateCommand {
+            command: "wrapper".into(),
+            args: strings(&[
+                "install",
+                "@earendil-works/pi-coding-agent@1.2.3",
+                "--name=@earendil-works/pi-coding-agent",
+                "--version",
+                "1.2.3",
+                "{unknown}",
+            ]),
+            display: "wrapper install @earendil-works/pi-coding-agent@1.2.3 --name=@earendil-works/pi-coding-agent --version 1.2.3 {unknown}".into(),
+        }
+    );
+    let spaced = make_configured_self_update_command(&strings(&["my tool", "{version}{{version}}"]), "pkg", "2.0.0");
+    assert_eq!(spaced.display, "\"my tool\" 2.0.0{2.0.0}");
+    assert_eq!(
+        make_configured_self_update_command(&strings(&["up", "{installSpec}"]), SELF_UPDATE_PACKAGE_NAME, "2.0.0").args,
+        ["pi-coding-agent@2.0.0"]
+    );
 }

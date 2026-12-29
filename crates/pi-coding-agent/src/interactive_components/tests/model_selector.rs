@@ -86,6 +86,20 @@ fn keeps_the_current_model_marked_while_browsing() {
 }
 
 #[test]
+fn fast_availability_depends_on_the_provider_as_well_as_the_model() {
+    let _kb = setup();
+    let mut openai = model("openai", "gpt-6.3-astra", "Astra");
+    openai.api = "openai-responses".into();
+    let gateway = Model { provider: "gateway".into(), ..openai.clone() };
+    let harness = Harness::new_shared(120, 30, |tui| {
+        ModelSelector::new(tui, None, source(vec![openai, gateway]), Vec::new(), |_| {}, || {}, Default::default())
+    });
+    let screen = harness.screen();
+    assert!(screen.contains("[openai] · Fast available"), "{screen}");
+    assert!(!screen.contains("[gateway] · Fast available"));
+}
+
+#[test]
 fn moves_by_one_page_with_remapped_selection_page_keys() {
     let _kb = setup_with(&[("tui.select.pageUp", "alt+v"), ("tui.select.pageDown", "ctrl+v")]);
     let models: Vec<Model> = (0..12).map(|i| model("faux", &format!("model-{i:02}"), "")).collect();
@@ -106,6 +120,34 @@ fn moves_by_one_page_with_remapped_selection_page_keys() {
     assert!(harness.component.borrow().captures_viewport_input());
     harness.send_all(&["\x16", "\x16", "\x1bv", keys::ENTER]);
     assert_eq!(selected.get(), ["model-01"]);
+}
+
+// #12676
+#[test]
+fn continues_the_search_term_from_model_term_when_typing() {
+    let _kb = setup();
+    let models = vec![model("faux", "alpha-1", ""), model("faux", "alpha-2", ""), model("faux", "beta-1", "")];
+    let selected = Calls::new();
+    let on_select = selected.recorder();
+    let options = ModelSelectorOptions { initial_search_input: Some("alpha".into()), ..Default::default() };
+    let harness = Harness::new_shared(120, 30, |tui| {
+        let mut on_select = on_select;
+        ModelSelector::new(
+            tui,
+            None,
+            source(models.clone()),
+            Vec::new(),
+            move |model: &Model| on_select(model.id.clone()),
+            || {},
+            options,
+        )
+    });
+
+    harness.send_all(&["-", "2"]);
+    assert_eq!(harness.component.borrow().search_input().borrow().get_value(), "alpha-2");
+
+    harness.send(keys::ENTER);
+    assert_eq!(selected.get(), ["alpha-2"]);
 }
 
 #[test]
@@ -209,6 +251,43 @@ fn alpha_models() -> Vec<Model> {
         model("faux", "alpha-3", "Alpha 3"),
         model("faux", "beta-1", "Beta 1"),
     ]
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn catalog_refresh_preserves_the_selected_model() {
+    type Case = (&'static str, usize, &'static [&'static str], &'static str);
+    let cases: [Case; 4] = [
+        ("", 2, &["alpha-1", "alpha-2", "alpha-3", "beta-1"], "alpha-3"),
+        ("alpha", 1, &["alpha-1", "alpha-2", "alpha-3", "beta-1"], "alpha-2"),
+        ("", 1, &["added-model", "alpha-1", "alpha-2", "alpha-3", "beta-1"], "alpha-2"),
+        ("", 1, &["alpha-1", "alpha-3", "beta-1"], "alpha-1"),
+    ];
+    local(async {
+        let _kb = setup();
+        for (query, browse, listed, expected) in cases {
+            let models = alpha_models();
+            let fake = source(models.clone());
+            let late = fake.clone();
+            let refresh: crate::interactive_components::model_selector::ModelRefreshFn = Box::new(move |_| {
+                Box::pin(async move {
+                    *late.models.borrow_mut() = listed.iter().map(|id| model("faux", id, id)).collect();
+                    Ok(ModelsRefreshResult::default())
+                })
+            });
+            let options = ModelSelectorOptions { refresh: Some(refresh), ..Default::default() };
+            let harness = Harness::new_shared(120, 30, |tui| {
+                ModelSelector::new(tui, Some(models[0].clone()), fake, Vec::new(), |_| {}, || {}, options)
+            });
+            harness.type_text(query);
+            harness.send_all(&vec![keys::DOWN; browse]);
+            assert!(harness.screen().contains("Refreshing model catalogs…"));
+            flush(&harness).await;
+            let text = rendered(&harness.component);
+            assert!(text.contains("Model catalogs refreshed."), "{text}");
+            assert_eq!(selected_model_id(&text).as_deref(), Some(expected), "{text}");
+        }
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "current_thread")]

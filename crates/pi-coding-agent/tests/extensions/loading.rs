@@ -4,14 +4,16 @@
 use std::sync::Arc;
 
 use pi_ai::providers::faux::FauxResponse;
-use pi_coding_agent::agent_session::{CreateServicesOptions, create_agent_session_services};
-use pi_coding_agent::app::{AppOptions, extension_trust_decision};
+use pi_coding_agent::agent_session::{AgentSessionServices, CreateServicesOptions, create_agent_session_services};
+use pi_coding_agent::app::{AppOptions, TrustPassSlot, extension_trust_decision, extension_trust_pass};
 use pi_coding_agent::extension_ui::ExtensionMode;
 use pi_coding_agent::extensions::{
-    LoadOptions, discover_extensions_in_dir, load_extensions, resolve_extension_entries,
+    LoadEntry, LoadOptions, LoadedExtensions, discover_extensions_in_dir, load_extensions, load_extensions_after,
+    load_extensions_unfinished, resolve_extension_entries,
 };
+use pi_coding_agent::session::SessionManager;
 use pi_coding_agent::settings::SettingsManager;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::extensions::harness::{RecordingUi, Setup, harness};
 
@@ -232,6 +234,361 @@ async fn project_trust_handlers_decide_with_the_startup_ui() {
     assert_eq!(ui.calls(), vec![format!("select: Trust {}? (tui, true) [Trust, Skip]", cwd.display())]);
     let skipped = AppOptions { project_trust_override: Some(false), ..options };
     assert!(extension_trust_decision(&skipped, &cwd).await.0.is_none());
+}
+
+/// An extension whose factory appends `name` to `log`, then runs `body`.
+fn logged(log: &std::path::Path, name: &str, body: &str) -> String {
+    let log = serde_json::to_string(&log.display().to_string()).unwrap();
+    format!(
+        "import {{ appendFileSync }} from \"node:fs\";\nconst log = {log};\nexport default function (pi) {{\n\tappendFileSync(log, \"{name}\\n\");\n{body}}}\n"
+    )
+}
+
+fn read_log(log: &std::path::Path) -> Vec<String> {
+    std::fs::read_to_string(log).unwrap_or_default().lines().map(str::to_string).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_load_continues_an_unfinished_load_of_some_of_its_files() {
+    let root = tempfile::tempdir().unwrap();
+    let (cwd, agent_dir, log) = (root.path().join("work"), root.path().join("agent"), root.path().join("log"));
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let entry = |name: &str| {
+        let path = root.path().join(format!("{name}.ts"));
+        std::fs::write(&path, logged(&log, name, "")).unwrap();
+        LoadEntry::file(path)
+    };
+    let (a, b, c) = (entry("a"), entry("b"), entry("c"));
+    let load = |entries: &[&LoadEntry]| LoadOptions {
+        entries: Some(entries.iter().map(|entry| (*entry).clone()).collect()),
+        ..LoadOptions::default()
+    };
+    let services = create_agent_session_services(CreateServicesOptions::new(&cwd, &agent_dir)).await;
+    let first = load_extensions_unfinished(&services, &load(&[&a, &b])).await;
+    let runner = first.runner.clone().expect("runner");
+    let kept = load_extensions_after(&services, &load(&[&a, &b, &c]), first).await;
+    assert!(kept.diagnostics.is_empty(), "{:?}", kept.diagnostics);
+    assert!(Arc::ptr_eq(kept.runner.as_ref().unwrap(), &runner), "the runner takes the rest");
+    assert_eq!(runner.extension_paths(), [a.path.clone(), b.path.clone(), c.path.clone()]);
+    assert_eq!(read_log(&log), ["a", "b", "c"]);
+    runner.shutdown();
+    std::fs::remove_file(&log).unwrap();
+
+    let first = load_extensions_unfinished(&services, &load(&[&a])).await;
+    let reordered = load_extensions_after(&services, &load(&[&c, &a]), first).await.runner.expect("runner");
+    assert_eq!(reordered.extension_paths(), [c.path.clone(), a.path.clone()]);
+    assert_eq!(read_log(&log), ["a", "c"], "a file before the loaded ones loads after them");
+    reordered.shutdown();
+    std::fs::remove_file(&log).unwrap();
+
+    let first = load_extensions_unfinished(&services, &load(&[&a, &b])).await;
+    let dropped = load_extensions_after(&services, &load(&[&b, &c]), first).await.runner.expect("runner");
+    assert_eq!(dropped.extension_paths(), [b.path.clone(), c.path.clone()]);
+    assert_eq!(read_log(&log), ["a", "b", "b", "c"], "a list without a loaded file loads again");
+    dropped.shutdown();
+    std::fs::remove_file(&log).unwrap();
+
+    let first = load_extensions_unfinished(&services, &load(&[&a])).await;
+    let twice = LoadEntry { path: b.path.clone(), ..c.clone() };
+    let twice = load_extensions_after(&services, &load(&[&a, &b, &twice]), first).await.runner.expect("runner");
+    assert_eq!(read_log(&log), ["a", "a", "b", "c"], "a list with one path twice loads again");
+    twice.shutdown();
+    std::fs::remove_file(&log).unwrap();
+
+    let first = load_extensions_unfinished(&services, &load(&[&a, &a])).await;
+    let once = load_extensions_after(&services, &load(&[&a]), first).await.runner.expect("runner");
+    assert_eq!(once.extension_paths(), vec![a.path.clone()]);
+    assert_eq!(read_log(&log), ["a", "a", "a"], "so does a first list with one path twice");
+    once.shutdown();
+    std::fs::remove_file(&log).unwrap();
+
+    let first = load_extensions_unfinished(&services, &load(&[&a])).await;
+    let runtime = Some(pi_coding_agent::settings::schema::ExtensionRuntime::QuickJs);
+    let requested = LoadOptions { runtime, ..load(&[&a]) };
+    let requested = load_extensions_after(&services, &requested, first).await.runner.expect("runner");
+    assert_eq!(read_log(&log), ["a", "a"], "another requested runtime loads again");
+    requested.shutdown();
+    std::fs::remove_file(&log).unwrap();
+
+    let finished = load_extensions(&services, &load(&[&b])).await;
+    let again = load_extensions_after(&services, &load(&[&b, &c]), finished).await.runner.expect("runner");
+    assert_eq!(read_log(&log), ["b", "b", "c"], "a finished load registered its providers already");
+    again.shutdown();
+}
+
+/// What a load leaves: extensions in order of path, errors, the models of provider `dup`, the
+/// default of flag `level`, and the MCP servers.
+fn outcome(loaded: &LoadedExtensions, services: &AgentSessionServices) -> Value {
+    let runner = loaded.runner.as_ref().expect("runner");
+    let all = services.model_runtime.all_models();
+    let models: Vec<String> = all.into_iter().filter(|model| model.provider == "dup").map(|model| model.id).collect();
+    // Every file registers `level`; which one the conflict names follows the list.
+    let errors: Vec<&str> = loaded
+        .diagnostics
+        .iter()
+        .map(|diagnostic| diagnostic.message.as_str())
+        .filter(|message| !message.contains("Flag \"--level\" conflicts with"))
+        .collect();
+    let level = runner.registry().flag("level").map(|flag| flag.default.clone());
+    let mut extensions = runner.extension_paths();
+    extensions.sort();
+    let servers: Vec<String> = runner.mcp_registry().list().iter().map(|server| format!("{server:?}")).collect();
+    json!({"extensions": extensions, "errors": errors, "models": models, "level": level, "servers": servers})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continued_load_registers_in_the_order_the_files_loaded() {
+    let root = tempfile::tempdir().unwrap();
+    let (cwd, agent_dir) = (root.path().join("work"), root.path().join("agent"));
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let model = |id: &str| {
+        format!(
+            "{{ id: \"{id}\", name: \"{id}\", api: \"dup-api\", provider: \"dup\", baseUrl: \"http://127.0.0.1:9/v1\", \
+             reasoning: false, input: [\"text\"], cost: {{ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }}, \
+             contextWindow: 4096, maxTokens: 256 }}"
+        )
+    };
+    // Each file claims the same provider and flag, and `same-server` the MCP server of `one`.
+    let entry = |name: &str, server: &str, provider: String| {
+        let source = format!(
+            "export default function (pi) {{\n\tpi.registerProvider({provider});\n\
+             \tpi.registerFlag(\"level\", {{ type: \"string\", default: \"{name}\" }});\n\
+             \tpi.registerMcpServer(\"{server}\", {{ command: \"{name}\" }});\n}}\n"
+        );
+        let path = root.path().join(format!("{name}.ts"));
+        std::fs::write(&path, source).unwrap();
+        LoadEntry::file(path)
+    };
+    let config = |name: &str| {
+        let model = model(name);
+        format!(
+            "\"dup\", {{ baseUrl: \"http://127.0.0.1:9/v1\", api: \"openai-completions\", apiKey: \"k\", models: [{model}] }}"
+        )
+    };
+    let unused = "() => { throw new Error(\"unused\"); }";
+    let native = format!(
+        "{{ id: \"dup\", name: \"Dup\", baseUrl: \"http://127.0.0.1:9/v1\", getModels: () => [{}], stream: {unused}, \
+         streamSimple: {unused} }}",
+        model("native")
+    );
+    let files = [
+        entry("native", "a", native),
+        entry("one", "b", config("one")),
+        entry("two", "c", config("two")),
+        entry("same-server", "b", config("same-server")),
+    ];
+    let load = |entries: &[usize]| LoadOptions {
+        entries: Some(entries.iter().map(|index| files[*index].clone()).collect()),
+        ..LoadOptions::default()
+    };
+    // The file of the first load, the final list, the model of `dup` (provider objects win, then
+    // the last config), and the default of `level`, which the first file sets.
+    let cases = [
+        (0, vec![0, 1], "native", "native"),
+        (1, vec![0, 1], "native", "one"),
+        (1, vec![1, 2], "two", "one"),
+        (2, vec![1, 2], "one", "two"),
+        (1, vec![2, 1], "two", "one"),
+        (1, vec![1, 3], "one", "one"),
+        (1, vec![3, 1], "one", "one"),
+        (3, vec![2, 1, 3], "two", "same-server"),
+    ];
+    for (first, last, model, level) in cases {
+        let loaded: Vec<usize> =
+            std::iter::once(first).chain(last.iter().copied().filter(|file| *file != first)).collect();
+        let services = create_agent_session_services(CreateServicesOptions::new(&cwd, &agent_dir)).await;
+        let single = load_extensions(&services, &load(&loaded)).await;
+        let expected = outcome(&single, &services);
+        assert_eq!((&expected["models"], &expected["level"]), (&json!([model]), &json!(level)), "{last:?}: {expected}");
+        assert_eq!(expected["errors"].as_array().unwrap().len(), usize::from(last.contains(&3)), "{expected}");
+        single.runner.unwrap().shutdown();
+
+        let services = create_agent_session_services(CreateServicesOptions::new(&cwd, &agent_dir)).await;
+        let pass = load_extensions_unfinished(&services, &load(&[first])).await;
+        let runner = pass.runner.clone().unwrap();
+        assert_eq!(outcome(&pass, &services)["models"], json!([]), "an unfinished load registers no provider");
+        let continued = load_extensions_after(&services, &load(&last), pass).await;
+        assert!(Arc::ptr_eq(continued.runner.as_ref().unwrap(), &runner));
+        assert_eq!(outcome(&continued, &services), expected, "{first} then {last:?}");
+        let loaded = runner.extension_paths();
+        let in_list = last.iter().map(|file| files[*file].path.clone()).filter(|path| loaded.contains(path));
+        assert_eq!(loaded, in_list.collect::<Vec<_>>(), "handlers run in the order of the list");
+        runner.shutdown();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_extension_that_fails_to_load_does_not_decide_project_trust() {
+    let root = tempfile::tempdir().unwrap();
+    let (cwd, options) = trust_fixture(root.path(), "undefined", true);
+    let server = "export default function (pi) {\n\tpi.registerMcpServer(\"docs\", { command: \"docs\" });\n";
+    let extensions = options.agent_dir.join("extensions");
+    std::fs::write(extensions.join("a.ts"), format!("{server}}}\n")).unwrap();
+    let handler = "\tpi.on(\"project_trust\", () => ({ trusted: \"yes\" }));\n";
+    std::fs::write(extensions.join("b.ts"), format!("{server}{handler}}}\n")).unwrap();
+    let (pass, _) = extension_trust_pass(&options, &cwd).await;
+    assert!(pass.expect("a pass").decision().is_none(), "the second claim of a server name fails the extension");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tool_or_flag_of_two_extensions_is_a_load_error() {
+    let root = tempfile::tempdir().unwrap();
+    let agent_dir = root.path().join("agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let entries: Vec<LoadEntry> = ["a", "b", "c"]
+        .into_iter()
+        .map(|name| {
+            let tool = if name == "c" { "own" } else { "shared" };
+            let source = format!(
+                "import {{ Type }} from \"typebox\";\nexport default function (pi) {{\n\
+                 \tpi.registerTool({{ name: \"{tool}\", label: \"x\", description: \"x\", parameters: Type.Object({{}}),\n\
+                 \t\tasync execute() {{ return {{ content: [{{ type: \"text\", text: \"{name}\" }}] }}; }} }});\n\
+                 \tpi.registerFlag(\"mode\", {{ type: \"string\", default: \"{name}\" }});\n}}\n"
+            );
+            let path = root.path().join(format!("{name}.ts"));
+            std::fs::write(&path, source).unwrap();
+            LoadEntry::file(path)
+        })
+        .collect();
+    let services = create_agent_session_services(CreateServicesOptions::new(root.path(), &agent_dir)).await;
+    let options = LoadOptions { entries: Some(entries.clone()), ..LoadOptions::default() };
+    let loaded = load_extensions(&services, &options).await;
+    let errors: Vec<&str> = loaded.diagnostics.iter().map(|diagnostic| diagnostic.message.as_str()).collect();
+    let [a, b, c] = [0, 1, 2].map(|index| entries[index].path.as_str());
+    assert_eq!(
+        errors,
+        [
+            format!("Failed to load extension \"{b}\": Tool \"shared\" conflicts with {a}"),
+            format!("Failed to load extension \"{b}\": Flag \"--mode\" conflicts with {a}"),
+            format!("Failed to load extension \"{c}\": Flag \"--mode\" conflicts with {a}"),
+        ]
+    );
+    let runner = loaded.runner.expect("runner");
+    assert_eq!(runner.extension_paths().len(), 3, "the extensions stay loaded, as upstream");
+    runner.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_name_that_shares_a_namespace_fails_the_extension() {
+    let root = tempfile::tempdir().unwrap();
+    let agent_dir = root.path().join("agent");
+    std::fs::create_dir_all(&agent_dir).unwrap();
+    let entries: Vec<LoadEntry> = [("a", "my-server"), ("b", "my_server")]
+        .into_iter()
+        .map(|(name, server)| {
+            let path = root.path().join(format!("{name}.ts"));
+            let source = format!(
+                "export default function (pi) {{\n\tpi.registerMcpServer(\"{server}\", {{ command: \"{name}\" }});\n}}\n"
+            );
+            std::fs::write(&path, source).unwrap();
+            LoadEntry::file(path)
+        })
+        .collect();
+    let services = create_agent_session_services(CreateServicesOptions::new(root.path(), &agent_dir)).await;
+    let options = LoadOptions { entries: Some(entries.clone()), ..LoadOptions::default() };
+    let loaded = load_extensions(&services, &options).await;
+    let runner = loaded.runner.clone().expect("runner");
+    assert_eq!(runner.extension_paths(), [entries[0].path.clone()], "b.ts fails to load");
+    let errors: Vec<&str> = loaded.diagnostics.iter().map(|diagnostic| diagnostic.message.as_str()).collect();
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("MCP server \"my_server\" conflicts with registered server \"my-server\"")),
+        "{errors:?}"
+    );
+    let servers: Vec<String> = runner.mcp_registry().list().into_iter().map(|server| server.name).collect();
+    assert_eq!(servers, ["my-server"]);
+    runner.shutdown();
+}
+
+/// A cwd whose `.pi/settings.json` needs a trust decision, and a user extension whose
+/// `project_trust` handler logs `trust` and returns `answer`; with `project_extension`, the
+/// project also has an extension. Every factory logs its name.
+fn trust_fixture(root: &std::path::Path, answer: &str, project_extension: bool) -> (std::path::PathBuf, AppOptions) {
+    let (cwd, agent_dir, log) = (root.join("work"), root.join("agent"), root.join("log"));
+    std::fs::create_dir_all(cwd.join(".pi/extensions")).unwrap();
+    std::fs::write(cwd.join(".pi/settings.json"), "{}").unwrap();
+    if project_extension {
+        std::fs::write(cwd.join(".pi/extensions/project.ts"), logged(&log, "project", "")).unwrap();
+    }
+    std::fs::create_dir_all(agent_dir.join("extensions")).unwrap();
+    let handler =
+        format!("\tpi.on(\"project_trust\", () => {{ appendFileSync(log, \"trust\\n\"); return {answer}; }});\n");
+    std::fs::write(agent_dir.join("extensions/user.ts"), logged(&log, "user", &handler)).unwrap();
+    let mut options = AppOptions {
+        agent_dir: agent_dir.clone(),
+        credential_env: Some(crate::offline_guard::credential_free_env()),
+        ..AppOptions::default()
+    };
+    options.resources.home = Some(agent_dir.join("home"));
+    (cwd, options)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_project_trust_pass_loads_user_extensions_once() {
+    for answer in ["{ trusted: \"yes\" }", "{ trusted: \"no\" }"] {
+        let root = tempfile::tempdir().unwrap();
+        let (cwd, options) = trust_fixture(root.path(), answer, false);
+        let user = options.agent_dir.join("extensions").join("user.ts").display().to_string();
+        let log = root.path().join("log");
+        let runtime = crate::offline_guard::app_runtime(options, SessionManager::in_memory(&cwd)).await;
+        assert_eq!(runtime.session().extension_runner().expect("runner").extension_paths(), [user]);
+        runtime.dispose().await;
+        assert_eq!(read_log(&log), ["user", "trust"], "{answer}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn project_extensions_come_first_and_each_factory_runs_once() {
+    let root = tempfile::tempdir().unwrap();
+    let (cwd, options) = trust_fixture(root.path(), "{ trusted: \"yes\" }", true);
+    let log = root.path().join("log");
+    let runtime = crate::offline_guard::app_runtime(options.clone(), SessionManager::in_memory(&cwd)).await;
+    let paths = runtime.session().extension_runner().expect("runner").extension_paths();
+    runtime.dispose().await;
+    assert_eq!(read_log(&log), ["user", "trust", "project"], "each factory runs once");
+    std::fs::remove_file(&log).unwrap();
+    let decided = AppOptions { project_trust_override: Some(true), ..options };
+    let runtime = crate::offline_guard::app_runtime(decided, SessionManager::in_memory(&cwd)).await;
+    assert_eq!(runtime.session().extension_runner().expect("runner").extension_paths(), paths);
+    runtime.dispose().await;
+    assert_eq!(read_log(&log), ["project", "user"]);
+}
+
+#[test]
+fn a_fallback_from_node_to_quickjs_loads_extensions_once() {
+    let root = tempfile::tempdir().unwrap();
+    let (cwd, options) = trust_fixture(root.path(), "{ trusted: \"yes\" }", true);
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_pi"))
+        .args(["--extension-runtime", "node", "--help"])
+        .current_dir(&cwd)
+        .env("PI_CODING_AGENT_DIR", &options.agent_dir)
+        .env("HOME", root.path())
+        .env("USERPROFILE", root.path())
+        .env("PI_OFFLINE", "1")
+        .env("PI_NODE_PATH", root.path().join("no-node"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(read_log(&root.path().join("log")), ["user", "trust", "project"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_runtime_keeps_the_startup_trust_pass() {
+    let root = tempfile::tempdir().unwrap();
+    let (cwd, options) = trust_fixture(root.path(), "undefined", false);
+    let store = pi_coding_agent::resources::trust::ProjectTrustStore::new(&options.agent_dir);
+    store.set(&cwd, Some(true)).unwrap();
+    let (pass, diagnostics) = extension_trust_pass(&options, &cwd).await;
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    assert!(pass.as_ref().expect("a pass").decision().is_none(), "the handler abstains");
+    let options = AppOptions { startup_trust_pass: TrustPassSlot::new(pass), ..options };
+    let runtime = crate::offline_guard::app_runtime(options, SessionManager::in_memory(&cwd)).await;
+    assert!(runtime.session().settings().is_project_trusted(), "the saved decision applies");
+    runtime.dispose().await;
+    assert_eq!(read_log(&root.path().join("log")), ["user", "trust"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

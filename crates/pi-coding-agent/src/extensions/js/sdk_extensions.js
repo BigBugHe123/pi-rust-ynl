@@ -5,11 +5,14 @@ import { call, callAsync, signalFor } from "./bridge.js";
 import { createCommandContext, createContext, createToolContext } from "./context.js";
 import { Runner, STALE_MESSAGE } from "./runner.js";
 import { busCall, closeBus, dataOf, openBus, plain } from "./sdk_mirror.js";
+import { loadoutView } from "./host.js";
+import { createExtensionRuntime } from "./sdk_runtime.js";
 import { sessionStream } from "./stream.js";
 import { unsupportedError } from "./unsupported.js";
 
-const HOOKS = ["prepareArguments", "reachesTools", "prepareLoadout"];
+const HOOKS = ["prepareArguments", "reachesTools", "prepareLoadout", "directCallError"];
 const MCP = ["registerMcpServer", "unregisterMcpServer", "getMcpServers", "callMcpTool"];
+const PENDING_NAMESPACES = ["registerPendingNamespace", "getPendingNamespaces"];
 const FILE_ONLY = ["handlers", "shortcuts", "messageRenderers", "entryRenderers", "toolRenderers"];
 const groups = new Map();
 
@@ -55,15 +58,16 @@ function publish(group) {
 
 function createGroup(id, loader) {
 	const group = { id, loaderId: loader._sdkId, loader, ids: new WeakMap(), nextId: 1 };
-	group.runtime = createRuntime((immediate) => {
-		if (!group.published) return;
-		if (immediate) {
-			if (group.scheduled) publish(group);
-		} else if (!group.scheduled) {
+	group.runtime = createRuntime(
+		() => {
+			if (!group.published || group.scheduled) return;
 			group.scheduled = true;
 			queueMicrotask(() => group.scheduled && publish(group));
-		}
-	});
+		},
+		() => {
+			if (group.published && group.scheduled) publish(group);
+		},
+	);
 	group.runtime.modelCall = (op, ...args) => call("resources.models", id, op, ...args);
 	group.runner = new Runner(group.runtime, sessionStream);
 	group.extensions = group.runner.extensions;
@@ -116,15 +120,8 @@ async function invoke(groupId, kind, target, payload) {
 
 function hook(groupId, target, { index, tool: name, hook: kind, input }) {
 	const tool = live(groupId, target).extensions[index]?.tools.get(name)?.definition;
-	if (kind === "prepareLoadout") {
-		const view = {
-			...input,
-			getExposure: (each) => input.exposures?.[each] ?? "direct",
-			getNamespace: (each) => input.namespaces?.[each],
-			getPromptGuidelines: (each) => input.guidelines?.[each] ?? [],
-		};
-		return tool?.prepareLoadout?.(view) ?? null;
-	}
+	if (kind === "prepareLoadout") return tool?.prepareLoadout?.(loadoutView(input)) ?? null;
+	if (kind === "directCallError") return tool?.directCallError?.(input.toolName, loadoutView(input.loadout)) ?? null;
 	return tool?.[kind]?.(input) ?? (kind === "reachesTools" ? [] : input);
 }
 
@@ -159,7 +156,7 @@ async function loadFactories(loader, groupId, builtins) {
 			: { path, source: "inline", scope: "temporary", origin: "top-level" };
 		const extension = createExtension(path, path, source);
 		const load = createExtensionAPI(extension, group.runtime, loader.cwd, loader.eventBus);
-		for (const name of MCP) {
+		for (const name of [...MCP, ...PENDING_NAMESPACES]) {
 			load.api[name] = () => {
 				throw unsupportedError(`extensionFactories pi.${name}`);
 			};
@@ -228,14 +225,10 @@ function assemble(state, { files, paths, errors, warnings }) {
 		}
 	}
 	const result = { extensions, errors, warnings: [...new Map(warnings.map((each) => [each.path, each])).values()] };
-	if (files.length === 0) result.runtime = state.group?.runtime;
-	else {
-		Object.defineProperty(result, "runtime", {
-			get: () => {
-				throw unsupportedError("DefaultResourceLoader.getExtensions().runtime with file extensions");
-			},
-		});
-	}
+	// Upstream always returns a runtime; pi-subagents spreads the result and reads its pending registrations.
+	// Only factories queue there: the providers and virtual models of file extensions register in the
+	// child's model runtime when the session is created.
+	result.runtime = state.group?.runtime ?? (state.emptyRuntime ??= createExtensionRuntime());
 	return result;
 }
 
@@ -251,6 +244,7 @@ export async function loadExtensions(loader, phase) {
 		state.bus = loaded.group;
 		openBus(loaded.group, loader);
 		state.group = undefined;
+		state.emptyRuntime = undefined;
 		state.cache = new Map();
 	}
 	if (!reuse && loaded.group) await callAsync("resources.busReady", loaded.group);

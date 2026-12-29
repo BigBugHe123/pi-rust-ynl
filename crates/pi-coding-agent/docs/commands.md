@@ -33,9 +33,10 @@ pi-rust adds these commands:
 | `/review` | Tells the agent to review the uncommitted changes. |
 | `/undo` | Restores the files that the edit and write tools changed during the last prompt. |
 | `/retry` | Runs the last prompt of the current branch again. |
+| `/experimental` | Opens settings for alpha, beta, and experimental features. |
 | `/extensions` | Opens a browser for the installed extensions and the marketplace. |
 | `/widgets` | Shows all widgets in full, or changes how they collapse. |
-| `/fast` | Turns fast mode on or off. See [Fast mode](providers.md#fast-mode-pi-rust-extension). |
+| `/fast [on\|off\|status]` | Toggles fast mode, sets it, or checks it for the current provider and model. See [Fast mode](providers.md#fast-mode-pi-rust-extension). |
 
 pi-rust also adds the prompt history and the Markdown output of `/export`. The `/export` command itself is in upstream pi.
 
@@ -82,7 +83,7 @@ The count of tokens in use is the usage that the last response reported, plus es
 - `xai` (SuperGrok, which includes Grok Build)
 - `google-antigravity`
 
-For each window, it shows a bar, the used percentage, and the time to the reset. `/usage <provider>` shows one provider. Each `/usage` fetches the limits again. A provider whose request fails shows the error.
+For each window, it shows a bar, the used percentage, and the time to the reset. `/usage <provider>` shows one provider. Each `/usage` fetches the limits again, except while a failed request waits for its `retry-after` time (5 minutes for an HTTP 429 without one) and the login is the same. A provider whose request fails shows the error.
 
 The status line extension (`marketplace:statusline`) shows the limits of the current provider with its `usage` and `usageReset` segments. [Subscription usage limits](../../../docs/providers/usage.md) lists the endpoints.
 
@@ -149,6 +150,14 @@ If a file changed after the agent wrote it, `/undo` does not restore that file a
 The new answer starts a new branch. To go back to the old answer, use `/tree`.
 
 `/retry` ignores custom messages and prompts from extensions, so it uses the last prompt that you sent. pi knows which prompts came from extensions only while the session that received them is open. After a resume, pi does not know. If the agent works or compacts, or if there is no prompt yet, `/retry` shows an error and sends nothing.
+
+## /experimental
+
+`/experimental` lists features marked **Alpha**, **Beta**, or **Experimental** in this build. It appears in command suggestions only when the menu has settings. You can always type `/experimental` directly. Press Esc to return to the editor.
+
+When settings are available, type to search and press Enter to change a value. Each setting appears in either `/experimental` or `/settings`. Moving it between menus keeps your saved value.
+
+You don't need `PI_EXPERIMENTAL=1` to open this menu. That variable still controls the separate `pi experimental` CLI commands.
 
 ## /extensions
 

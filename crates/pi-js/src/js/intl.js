@@ -3,6 +3,14 @@
 const encoding = native.encoding;
 const WORD_LIKE = /[\p{L}\p{N}]/u;
 
+function getCanonicalLocales(locales) {
+  return locales === undefined ? [] : require("internal/intl_locale").canonicalizeLocaleList(locales);
+}
+
+function validateLocales(locales) {
+  if (locales !== undefined) getCanonicalLocales(locales);
+}
+
 function segmentsOf(input, granularity) {
   const text = String(input);
   const parts = encoding.segment(text, granularity);
@@ -33,7 +41,8 @@ class Segments {
 
 class Segmenter {
   #granularity;
-  constructor(_locales, options = {}) {
+  constructor(locales = undefined, options = {}) {
+    validateLocales(locales);
     const granularity = options.granularity ?? "grapheme";
     if (!["grapheme", "word", "sentence"].includes(granularity)) {
       throw new RangeError(`Value ${granularity} out of range for Intl.Segmenter options property granularity`);
@@ -46,9 +55,6 @@ class Segmenter {
   resolvedOptions() {
     return { locale: "en-US", granularity: this.#granularity };
   }
-  static supportedLocalesOf() {
-    return ["en-US"];
-  }
 }
 
 function group(digits) {
@@ -57,7 +63,8 @@ function group(digits) {
 
 class NumberFormat {
   #options;
-  constructor(_locales, options = {}) {
+  constructor(locales = undefined, options = {}) {
+    validateLocales(locales);
     this.#options = { ...options };
   }
   format(value) {
@@ -92,9 +99,6 @@ class NumberFormat {
   resolvedOptions() {
     return { locale: "en-US", numberingSystem: "latn", style: "decimal", ...this.#options };
   }
-  static supportedLocalesOf() {
-    return ["en-US"];
-  }
 }
 
 const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
@@ -103,7 +107,8 @@ const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Frida
 
 class DateTimeFormat {
   #options;
-  constructor(_locales, options = {}) {
+  constructor(locales = undefined, options = {}) {
+    validateLocales(locales);
     this.#options = { ...options };
   }
   format(value) {
@@ -134,12 +139,12 @@ class DateTimeFormat {
     const timeZone = process.env.TZ || "UTC";
     return { locale: "en-US", calendar: "gregory", numberingSystem: "latn", timeZone, ...this.#options };
   }
-  static supportedLocalesOf() {
-    return ["en-US"];
-  }
 }
 
 class PluralRules {
+  constructor(locales = undefined) {
+    validateLocales(locales);
+  }
   select(value) {
     return Number(value) === 1 ? "one" : "other";
   }
@@ -150,7 +155,8 @@ class PluralRules {
 
 class Collator {
   #options;
-  constructor(_locales, options = {}) {
+  constructor(locales = undefined, options = {}) {
+    validateLocales(locales);
     this.#options = options;
   }
   compare = (left, right) => {
@@ -178,6 +184,28 @@ module.exports = {
   DateTimeFormat,
   PluralRules,
   Collator,
-  getCanonicalLocales: (locales) => (locales === undefined ? [] : [].concat(locales)),
+  getCanonicalLocales,
   supportedValuesOf: () => [],
 };
+
+[Segmenter, NumberFormat, DateTimeFormat, PluralRules, Collator].forEach((ctor) => {
+  const name = ctor.name;
+  let available;
+  const method = {
+    supportedLocalesOf(locales) {
+      if (!available) {
+        available = new Set();
+        require("internal/intl_supported")[name].split(" ").forEach((tag) => available.add(tag));
+      }
+      return require("internal/intl_locale").supportedLocalesOf("Intl." + name, available, locales, arguments[1]);
+    },
+  };
+  Object.defineProperty(ctor, "supportedLocalesOf", { value: method.supportedLocalesOf, writable: true, configurable: true });
+});
+
+// Defining the constructor must also work before Object.freeze(Intl).
+Object.defineProperty(module.exports, "ListFormat", {
+  value: require("internal/intl_list").ListFormat,
+  writable: true,
+  configurable: true,
+});

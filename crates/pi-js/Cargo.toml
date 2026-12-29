@@ -8,6 +8,7 @@ publish.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 autotests = false
+build = "build/main.rs"
 
 [dependencies]
 base64.workspace = true
@@ -56,13 +57,13 @@ oxc_span = "0.153.0"
 oxc_transformer = "0.153.0"
 p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "ecdh", "std"] }
 p384 = { version = "0.14.0", default-features = false, features = ["ecdsa", "ecdh", "std"] }
-p521 = { version = "0.14.0", default-features = false, features = ["ecdsa", "ecdh", "std"] }
+p521 = { version = "0.14.1", default-features = false, features = ["ecdsa", "ecdh", "std"] }
 pkcs8 = { version = "0.11.0", default-features = false, features = ["encryption", "3des"] }
 rsa = { version = "0.10.0", default-features = false, features = ["std", "hazmat", "pkcs1v15"] }
 sha1 = "0.11.0"
 socket2 = { version = "0.6.5", features = ["all"] }
 unicode-segmentation = "1.12"
-url = "2.5.8"
+url = "2.5.9"
 webpki-root-certs = "1"
 x25519-dalek = { version = "3.0.0", features = ["static_secrets"] }
 zstd = { version = "0.13.3", default-features = false }
@@ -70,16 +71,17 @@ x448 = { version = "=0.14.0-pre.12", default-features = false }
 idna = "1.1"
 h2 = "0.4"
 http = "1"
-httparse = "1.10.1"
+pi-llhttp = { path = "../pi-llhttp" }
 bytes = "1"
-rusqlite = { version = "0.40", features = ["bundled", "backup", "column_decltype", "column_metadata", "functions", "window"] }
-wasmi = { version = "0.46.0", default-features = false, features = ["std", "simd"] }
+rusqlite = { version = "0.44", features = ["bundled", "backup", "column_decltype", "column_metadata", "functions", "window"] }
+wasmi = { version = "0.47.1", default-features = false, features = ["std", "simd"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.190"
 
 [target.'cfg(windows)'.dependencies]
 ipconfig = "0.3.4"
+winsafe = { version = "=0.0.24", features = ["advapi", "kernel"] }
 windows-sys = { version = "0.61.2", features = [
     "Wdk_System_SystemInformation",
     "Win32_Foundation",
@@ -92,18 +94,39 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_Threading",
 ] }
 
-# rquickjs-sys ships pregenerated bindings for every release target except armv7 musl.
-[target.'cfg(not(all(target_arch = "arm", target_env = "musl")))'.dependencies]
+# rquickjs-sys has no pregenerated bindings for armv7 musl or Android.
+[target.'cfg(not(any(all(target_arch = "arm", target_env = "musl"), target_os = "android")))'.dependencies]
 rquickjs = { version = "0.14.0", default-features = false, features = ["std", "loader"] }
 
-[target.'cfg(all(target_arch = "arm", target_env = "musl"))'.dependencies]
+[target.'cfg(any(all(target_arch = "arm", target_env = "musl"), target_os = "android"))'.dependencies]
 rquickjs = { version = "0.14.0", default-features = false, features = ["std", "loader", "bindgen"] }
+
+# build/main.rs compiles the built-in modules with the same QuickJS and instruments their awaits.
+[build-dependencies]
+oxc_allocator = "0.153.0"
+oxc_ast = "0.153.0"
+oxc_ast_visit = "0.153.0"
+oxc_parser = "0.153.0"
+oxc_span = "0.153.0"
+
+[target.'cfg(not(any(all(target_arch = "arm", target_env = "musl"), target_os = "android")))'.build-dependencies]
+rquickjs-sys = "0.14.0"
+
+[target.'cfg(any(all(target_arch = "arm", target_env = "musl"), target_os = "android"))'.build-dependencies]
+rquickjs-sys = { version = "0.14.0", features = ["bindgen"] }
 
 
 # Same lints as the workspace, except `unsafe_code` is `deny` instead of `forbid`: modules that
 # need FFI allow it locally: system calls (`node/sys.rs`, `node/os_cpus.rs`, `node/fs_meta.rs`,
-# `node/child_stdio.rs`, `node/dgram_ssm.rs`), SharedArrayBuffer memory (`node/shared.rs`), SQLite
-# functions and iterators (`node/sqlite_fn.rs`, `node/sqlite_iter.rs`), and wasm memory (`node/wasm_objects.rs`).
+# `node/child_stdio.rs`, `node/dgram_ssm.rs`, `node/inherited.rs`), sockets passed over IPC
+# (`node/handles.rs`), getaddrinfo (`node/dns/getaddrinfo.rs`), SharedArrayBuffer memory and view flags
+# (`node/shared.rs`), typed array bytes (`runtime/convert.rs`), SQLite functions and iterators
+# (`node/sqlite_fn.rs`, `node/sqlite_iter.rs`), wasm memory (`node/wasm_objects.rs`), vm contexts
+# (`node/vm.rs`), QuickJS memory usage (`node/context.rs`), `process.exit` (`node/process_exit.rs`),
+# the site of an uncaught error (`node/process_fatal.rs`), module bytecode (`modules/compile.rs`),
+# built-in bytecode (`node/builtins.rs`, `build/main.rs`), GC and memory-limit hooks (`node/heap_events.rs`),
+# `require` of ES modules (`modules/mod.rs`), and CommonJS files imported as ES modules
+# (`modules/cjs_module.rs`).
 [lints.rust]
 unsafe_code = "deny"
 
@@ -114,6 +137,10 @@ all = { level = "warn", priority = -1 }
 [[test]]
 name = "integration"
 path = "tests/main.rs"
+
+# process.cpuUsage() must not count unrelated tests running in parallel.
+[[test]]
+name = "v8_yield_compile"
 
 # Forked children run this test binary, so it needs its own main.
 [[test]]
@@ -138,4 +165,12 @@ harness = false
 
 [[test]]
 name = "node_ipc_cloexec"
+harness = false
+
+[[test]]
+name = "node_http_options"
+harness = false
+
+[[test]]
+name = "node_process_fatal"
 harness = false

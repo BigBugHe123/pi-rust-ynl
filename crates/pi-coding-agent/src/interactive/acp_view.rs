@@ -1,4 +1,4 @@
-//! `/acp`: the ACP agent browser, and `/acp mode`.
+//! `/acp`: the ACP agent browser and session controls.
 
 #[path = "acp_view_component/mod.rs"]
 mod component;
@@ -20,8 +20,17 @@ use crate::settings::SettingsManager;
 
 impl InteractiveMode {
     pub(super) fn handle_acp_command(&self, args: Option<String>) {
-        match args.as_deref() {
-            Some("mode") => self.acp_mode(),
+        let args = args.as_deref().unwrap_or_default();
+        let (action, value) = args.split_once(char::is_whitespace).unwrap_or((args, ""));
+        match action {
+            "mode" if value.is_empty() => self.acp_mode(),
+            "auto-approve" => self.acp_auto_approve(value.trim()),
+            "sessions" | "delete" => self.acp_history(action == "delete"),
+            "context" | "compact" | "status" | "login-mcp" => {
+                self.agent_control(action, value.trim(), |mode| {
+                    mode.show_warning("The active agent does not offer this action.");
+                });
+            }
             _ => self.show_acp_browser(),
         }
     }
@@ -66,6 +75,12 @@ impl InteractiveMode {
                                 let Some((entry, _)) = find(&settings, &id) else { continue };
                                 close();
                                 mode.acp_login(entry);
+                                break;
+                            }
+                            AcpAction::LoginStatus(ref id) | AcpAction::Logout(ref id) => {
+                                let Some((entry, _)) = find(&settings, id) else { continue };
+                                close();
+                                mode.acp_account(entry, matches!(action, AcpAction::Logout(_)));
                                 break;
                             }
                             AcpAction::SetDefault(id) => {
@@ -198,7 +213,11 @@ async fn apply(
             }
             Ok(format!("Removed {}.", entry.name))
         }
-        AcpAction::Close | AcpAction::Login(_) | AcpAction::SetDefault(_) => Ok(String::new()),
+        AcpAction::Close
+        | AcpAction::Login(_)
+        | AcpAction::LoginStatus(_)
+        | AcpAction::Logout(_)
+        | AcpAction::SetDefault(_) => Ok(String::new()),
     }
 }
 
@@ -336,15 +355,19 @@ mod tests {
         browser.handle_input(keys::ENTER);
         let text = render_text(&mut browser, 120);
         assert!(text.contains("ID (read-only): agent") && text.contains("Scope: project (read-only)"), "{text}");
+        browser.handle_input("\x01");
         browser.handle_input("\x0b");
         browser.handle_input("Renamed Agent");
         browser.handle_input(keys::TAB);
+        browser.handle_input("\x01");
         browser.handle_input("\x0b");
         browser.handle_input("new-cli");
         browser.handle_input(keys::TAB);
         browser.handle_input(keys::TAB);
+        browser.handle_input("\x01");
         browser.handle_input("\x0b");
         browser.handle_input(keys::TAB);
+        browser.handle_input("\x01");
         browser.handle_input("\x0b");
         browser.handle_input(keys::TAB);
         browser.handle_input(keys::TAB);

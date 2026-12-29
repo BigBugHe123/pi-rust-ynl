@@ -6,6 +6,7 @@ use std::rc::{Rc, Weak};
 use std::time::Duration;
 
 use pi_ai::Model;
+use pi_ai::simple_options::supports_fast;
 use pi_tui::components::{Input, Text};
 use pi_tui::list_overflow::ListRow;
 use pi_tui::{Component, Container, Tui, component, get_keybindings, get_select_page_index};
@@ -51,6 +52,7 @@ fn models_equal(a: Option<&Model>, b: &Model) -> bool {
 }
 
 pub struct ModelSelector {
+    pub(crate) patch: super::common::SelectorPatch,
     container: Container,
     search_input: Rc<RefCell<Input>>,
     submitted: Rc<Cell<bool>>,
@@ -134,6 +136,7 @@ impl ModelSelector {
 
         let refresh_status = if options.refresh.is_some() { "Refreshing model catalogs…" } else { "" };
         let mut selector = Self {
+            patch: Default::default(),
             container,
             search_input,
             submitted,
@@ -162,7 +165,7 @@ impl ModelSelector {
         };
         selector.load_models_from_snapshot();
         match &initial {
-            Some(initial) => selector.filter_models(initial),
+            Some(initial) => selector.filter_models(initial, None),
             None => selector.update_list(),
         }
         tui.request_render(false);
@@ -225,13 +228,13 @@ impl ModelSelector {
         let current = self.current_model.as_ref();
         self.selected_index = self.active.iter().position(|model| models_equal(current, model)).unwrap_or(0);
         let query = self.search_input.borrow().get_value().to_string();
-        self.filter_models(&query);
+        self.filter_models(&query, None);
         if let Some(scope_text) = &self.scope_text {
             scope_text.borrow_mut().set_text(&scope_line(self.scope));
         }
     }
 
-    fn filter_models(&mut self, query: &str) {
+    fn filter_models(&mut self, query: &str, preferred: Option<&Model>) {
         if query.is_empty() {
             self.filtered = self.active.clone();
         } else {
@@ -249,8 +252,12 @@ impl ModelSelector {
                 self.filtered = filtered;
             }
         }
-        self.selected_index =
-            if query.is_empty() { self.selected_index.min(self.filtered.len().saturating_sub(1)) } else { 0 };
+        let preferred = preferred.and_then(|_| self.filtered.iter().position(|model| models_equal(preferred, model)));
+        self.selected_index = match preferred {
+            Some(index) => index,
+            None if query.is_empty() => self.selected_index.min(self.filtered.len().saturating_sub(1)),
+            None => 0,
+        };
         self.update_list();
     }
 
@@ -268,7 +275,8 @@ impl ModelSelector {
                 .map_or_else(String::new, |name| fg(ThemeColor::Muted, &format!(" ({name})")));
             let provider = fg(ThemeColor::Muted, &format!("[{}]", model.provider));
             let badge = if self.is_default_model(model) { fg(ThemeColor::Muted, " · default") } else { String::new() };
-            rows.push(ListRow::new(format!("{cursor}{marker}"), format!("{id}{name} {provider}{badge}")));
+            let fast = if supports_fast(model) { fg(ThemeColor::Muted, " · Fast available") } else { String::new() };
+            rows.push(ListRow::new(format!("{cursor}{marker}"), format!("{id}{name} {provider}{fast}{badge}")));
         }
         list.add_child(list_rows(rows, self.selected_index, MAX_VISIBLE));
         if let Some(error) = &self.error_message {
@@ -319,9 +327,11 @@ impl ModelSelector {
                 errors.join(", ")
             )),
         };
+        // A refresh can move the selected model to a different row.
+        let selected = self.filtered.get(self.selected_index).cloned();
         self.load_models_from_snapshot();
         let query = self.search_input.borrow().get_value().to_string();
-        self.filter_models(&query);
+        self.filter_models(&query, selected.as_ref());
     }
 
     /// Stops the background refresh.
@@ -381,7 +391,7 @@ async fn run_refresh(selector: Weak<RefCell<ModelSelector>>, refresh: ModelRefre
 
 impl Component for ModelSelector {
     fn render(&mut self, width: usize) -> Vec<String> {
-        self.container.render(width)
+        self.patch.apply(self.container.render(width), width)
     }
 
     fn handle_input(&mut self, data: &str) {
@@ -431,7 +441,7 @@ impl Component for ModelSelector {
                 self.select();
             }
             let query = self.search_input.borrow().get_value().to_string();
-            self.filter_models(&query);
+            self.filter_models(&query, None);
         }
     }
 

@@ -132,7 +132,11 @@ impl ExtensionUi for NativeUi {
 
     fn footer_data(&self, kind: &str) -> Value {
         self.footer_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if kind == "gitBranch" { self.git_branch.lock().unwrap().clone() } else { Value::Null }
+        match kind {
+            "gitBranch" => self.git_branch.lock().unwrap().clone(),
+            "statuses" => json!({"build": "2 jobs"}),
+            _ => Value::Null,
+        }
     }
 
     fn add_autocomplete_provider(&self, factory: ComponentFactory) {
@@ -370,8 +374,10 @@ async fn aborting_a_tool_call_cancels_the_request() {
     eventually(|| !h.events_of("tool_execution_update").is_empty()).await;
     h.session.abort().await;
     let _ = run.await.unwrap();
+    // The child's own error can come after `ABORT_GRACE`, when the result already is an abort error.
+    eventually(|| entry_data(&h, "native-cancelled") == Some(json!({"toolCallId": "c1"}))).await;
     let ends = texts(&h, "tool_execution_end");
-    assert!(ends.iter().any(|end| end.contains("cancelled by host")), "{ends:?}");
+    assert!(ends.iter().any(|end| end.contains(r#""isError":true"#)), "{ends:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -536,7 +542,11 @@ async fn exec_writes_stdin_to_the_process() {
 async fn exec_caps_output_at_max_buffer_and_validates_it() {
     let (h, _ui) = native(Vec::new()).await;
     h.session.prompt("/native-exec-cap", Vec::new()).await.unwrap();
-    let start = &env!("CARGO_PKG_VERSION")[..3];
+    let version = match std::env::var("PI_REPORT_UPSTREAM_VERSION").as_deref() {
+        Ok("0") => env!("CARGO_PKG_VERSION"),
+        _ => pi_ai::UPSTREAM_PI_VERSION,
+    };
+    let start = &version[..3];
     let mut data = entry_data(&h, "native-exec-cap").expect("entry");
     // 1 when the command exits after its pipes close, 143 when the SIGTERM ends it first.
     let code = data["capped"]["code"].take();
@@ -581,7 +591,9 @@ async fn footer_changes_reach_footer_changed_subscribers() {
     eventually(|| ui.widget("native").is_some()).await;
     *ui.git_branch.lock().unwrap() = json!("feature-x");
     eventually(|| entry_data(&h, "native-footer").is_some()).await;
-    assert_eq!(entry_data(&h, "native-footer").unwrap()["gitBranch"], json!("feature-x"));
+    let footer = entry_data(&h, "native-footer").unwrap();
+    assert_eq!(footer["gitBranch"], json!("feature-x"));
+    assert_eq!(footer["extensionStatuses"], json!({"build": "2 jobs"}));
 }
 
 #[tokio::test(flavor = "multi_thread")]

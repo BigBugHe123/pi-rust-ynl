@@ -30,12 +30,12 @@ impl RpcExtensionHost for ExtensionRpcHost {
         }
         session.mark_binding_extensions();
         let shutdown = binding.shutdown.clone();
-        let reporter = binding.clone();
+        let reporter = binding.output.clone();
         let bindings = ExtensionBindings {
             ui: binding.ui.clone(),
             mode: binding.mode(),
             runtime: Some(Arc::downgrade(&binding.runtime)),
-            shutdown: Some(Arc::new(move || shutdown.request())),
+            shutdown: Some(Arc::new(move |_next| shutdown.request())),
             abort: None,
             on_error: Some(Arc::new(move |error: &ExtensionError| {
                 reporter.report_error(&ExtensionErrorRecord {

@@ -415,12 +415,12 @@ async fn namespaces_and_grammar_tool_calls_round_trip() {
     let replayed = convert_messages(&model, &history, &grammar).unwrap();
     assert_eq!(
         replayed[0],
-        json!({"type": "function_call", "call_id": "call_test", "name": "lookup", "id": "fc_test",
-        "arguments": "{\"value\":\"hello\"}", "namespace": "dynamic_tools"})
+        json!({"type": "function_call", "call_id": "call_test", "name": "lookup", "status": "completed",
+        "id": "fc_test", "arguments": "{\"value\":\"hello\"}", "namespace": "dynamic_tools"})
     );
     assert_eq!(
         replayed[1],
-        json!({"type": "custom_tool_call", "call_id": "call_custom", "name": "query",
+        json!({"type": "custom_tool_call", "call_id": "call_custom", "name": "query", "status": "completed",
         "input": "hel\"lo", "id": "ctc_test", "namespace": "dynamic_tools"})
     );
     let other = crate::types::Model { id: "other".into(), ..model.clone() };
@@ -462,6 +462,29 @@ async fn grammar_and_strict_tools_use_constrained_sampling() {
     let (_, message) = collect(OpenAIResponses.stream(&self::model(json!({})), &context, options())).await;
     let expected = "Tool \"lookup\" requires JSON-schema constrained sampling, but strict tools are unsupported.";
     assert_eq!(message.error_message.as_deref(), Some(expected));
+}
+
+/// Copilot treats a Responses tool without `strict` as strict and fills omitted optional
+/// arguments with "" or invented values (upstream #12286).
+#[tokio::test]
+async fn catalog_responses_models_send_strict_explicitly() {
+    let copilot = crate::models::builtin_models().iter().filter(|model| model.provider == "github-copilot");
+    let mut models: Vec<_> = copilot.filter(|model| model.api == API).cloned().collect();
+    assert!(models.len() > 10, "{} Copilot Responses models", models.len());
+    let cloudflare = crate::models::builtin_models()
+        .iter()
+        .find(|model| model.provider == "cloudflare-ai-gateway" && model.id == "gpt-5.6-sol" && model.api == API);
+    models.push(cloudflare.expect("cloudflare-ai-gateway/gpt-5.6-sol").clone());
+    let context = Context { tools: vec![tool("plain")], messages: vec![Message::user("x")], ..Context::default() };
+    for model in models {
+        let model = crate::types::Model { base_url: UNREACHABLE.into(), ..model };
+        let payload = capture_payload(&OpenAIResponses, &model, &context, options()).await;
+        // Models with `additional_tools` declare tools in an input item instead of `tools`.
+        let additional = payload["input"].as_array().unwrap().iter().find(|item| item["type"] == "additional_tools");
+        let declared = additional.map_or(&payload["tools"][0], |item| &item["tools"][0]);
+        assert_eq!(declared["name"], "plain", "{}/{}", model.provider, model.id);
+        assert_eq!(declared["strict"], false, "{}/{}", model.provider, model.id);
+    }
 }
 
 #[tokio::test]
@@ -564,4 +587,104 @@ async fn mid_convo_effort_sends_levels_as_configuration_updates() {
     let payload = capture_payload(&OpenAIResponses, &openai, &context, sign_in).await;
     assert_eq!(payload["reasoning"]["effort"], "high");
     assert!(payload["input"].as_array().unwrap().iter().all(|item| item["type"] != "configuration_update"));
+}
+
+/// On Copilot, GPT-6 effort changes go in `configuration_update` items because a changed
+/// `reasoning.effort` drops the prompt cache, and GPT-5.3 Codex gets system messages in place
+/// because it ignores them folded into the leading prompt (upstream #12316).
+#[tokio::test]
+async fn catalog_copilot_models_keep_effort_and_system_messages_in_the_conversation() {
+    let copilot = |id: &str| {
+        let model = crate::models::builtin_models()
+            .iter()
+            .find(|model| model.provider == "github-copilot" && model.id == id && model.api == API)
+            .unwrap_or_else(|| panic!("github-copilot/{id}"));
+        crate::types::Model { base_url: UNREACHABLE.into(), ..model.clone() }
+    };
+    let context = Context { messages: vec![Message::user("x")], ..Context::default() };
+    let high = StreamOptions { reasoning: Some(crate::types::ThinkingLevel::High), ..options() };
+    let updates = |payload: &Value| {
+        let input = payload["input"].as_array().unwrap();
+        input.iter().filter(|item| item["type"] == "configuration_update").count()
+    };
+    for id in ["gpt-6-sol", "gpt-6-luna", "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.3-astra"] {
+        let payload = capture_payload(&OpenAIResponses, &copilot(id), &context, high.clone()).await;
+        assert_eq!((payload["reasoning"]["effort"].as_str(), updates(&payload)), (Some("medium"), 1), "{id}");
+    }
+    let payload = capture_payload(&OpenAIResponses, &copilot("gpt-5.6-sol"), &context, high).await;
+    assert_eq!((payload["reasoning"]["effort"].as_str(), updates(&payload)), (Some("high"), 0));
+
+    let messages = vec![
+        system(json!({"role": "system", "content": "base prompt", "timestamp": 0})),
+        Message::user("before"),
+        system(json!({"role": "system", "content": "updated guidance", "timestamp": 2})),
+        Message::user("after"),
+    ];
+    let context = Context { messages, ..Context::default() };
+    for (id, in_place) in [("gpt-5.3-codex", true), ("mai-code-1.1-flash", true), ("grok-4.7", false)] {
+        let payload = capture_payload(&OpenAIResponses, &copilot(id), &context, options()).await;
+        let input = payload["input"].as_array().unwrap();
+        let texts: Vec<String> = input.iter().map(|item| item["content"].to_string()).collect();
+        let before = texts.iter().position(|text| text.contains("before")).unwrap();
+        let update = texts.iter().position(|text| text.contains("updated guidance")).unwrap();
+        assert_eq!(update > before, in_place, "{id}: {texts:?}");
+    }
+}
+
+// #12367: OpenAI returns tool calls with status "completed". Replaying them without it changes the input
+// before later reasoning items, which GPT-6.2 then drops as prefix_mismatch once a Codex WebSocket
+// continuation ends and the full input is sent again.
+#[test]
+fn replays_function_and_custom_tool_calls_with_the_status_the_api_returned() {
+    let model = crate::models::builtin_models()
+        .iter()
+        .find(|model| model.provider == "openai-codex" && model.id == "gpt-6.2-sol")
+        .cloned()
+        .unwrap();
+    let call = |id: &str, name: &str, arguments: Value| {
+        crate::types::ContentBlock::ToolCall(crate::types::ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: arguments.as_object().cloned().unwrap(),
+            ..Default::default()
+        })
+    };
+    let assistant = Message::Assistant(crate::types::AssistantMessage {
+        content: vec![
+            call("call_1|fc_1", "read", json!({"path": "calc.py"})),
+            call("call_2|ctc_2", "codemode", json!({"code": "text(1)"})),
+        ],
+        api: model.api.clone(),
+        provider: model.provider.clone(),
+        model: model.id.clone(),
+        stop_reason: StopReason::ToolUse,
+        ..Default::default()
+    });
+    let tool_result = |id: &str, name: &str| {
+        Message::ToolResult(crate::types::ToolResultMessage {
+            tool_call_id: id.into(),
+            tool_name: name.into(),
+            content: vec![crate::types::ContentBlock::text("ok")],
+            ..Default::default()
+        })
+    };
+    let messages = vec![
+        Message::user("Use the tools."),
+        assistant,
+        tool_result("call_1|fc_1", "read"),
+        tool_result("call_2|ctc_2", "codemode"),
+    ];
+    let context = normalize_context(&Context { messages, ..Context::default() });
+    let options = ConvertOptions {
+        tool_call_providers: &["openai-codex"],
+        grammar_tool_input_properties: BTreeMap::from([("codemode".to_string(), "code".to_string())]),
+        ..ConvertOptions::default()
+    };
+    let input = convert_messages(&model, &context, &options).unwrap();
+    assert!(input.contains(&json!({"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "read",
+        "arguments": "{\"path\":\"calc.py\"}", "status": "completed"})));
+    assert!(
+        input.contains(&json!({"type": "custom_tool_call", "id": "ctc_2", "call_id": "call_2", "name": "codemode",
+        "input": "text(1)", "status": "completed"}))
+    );
 }

@@ -121,7 +121,11 @@ async fn mcp_call(runner: &Arc<ExtensionRunner>, args: &Args) -> Value {
                 McpCallError::Cancelled => -32800,
                 McpCallError::Failed(_) => -32603,
             };
-            failure(code, error.to_string())
+            let mut reply = failure(code, error.to_string());
+            if let McpCallError::Failed(pi_mcp::McpError::Rpc { data: Some(data), .. }) = error {
+                reply["data"] = data;
+            }
+            reply
         }
     }
 }
@@ -264,6 +268,15 @@ pub(crate) async fn run(runner: Arc<ExtensionRunner>, op: &str, args: Vec<HostVa
                         run.await.map_err(|failure| error(format!("{failure:#}")))?;
                     }
                     Value::Null
+                }
+                "waitPendingNamespace" => {
+                    let name = args.str(1)?;
+                    let pending =
+                        session.pending_namespaces().into_iter().find(|pending| pending.namespace.name == name);
+                    match pending {
+                        Some(pending) => json!(pending.ready.wait().await.err()),
+                        None => Value::Null,
+                    }
                 }
                 "sendUserMessage" => {
                     let epoch = session.abort_epoch();

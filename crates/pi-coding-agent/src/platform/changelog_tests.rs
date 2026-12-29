@@ -32,10 +32,23 @@ fn embedded_changelog_parses() {
 #[test]
 fn new_entries_compare_numerically() {
     let entries = parse_changelog(SAMPLE);
-    assert_eq!(versions(&get_new_entries(&entries, "0.2.9")), ["0.3.1", "0.3.0", "0.2.10"]);
-    assert_eq!(versions(&get_new_entries(&entries, "0.3.0")), ["0.3.1"]);
-    assert!(get_new_entries(&entries, "0.3.1").is_empty());
-    assert_eq!(versions(&get_new_entries(&entries, "0.3.1-beta")), ["0.3.1"]);
+    let newer = |last: &str| get_new_entries(&entries, last).map(|entries| versions(&entries).join(" "));
+    assert_eq!(newer("0.2.9").as_deref(), Some("0.3.1 0.3.0 0.2.10"));
+    assert_eq!(newer("0.3.0").as_deref(), Some("0.3.1"));
+    for current in ["0.3.1", "v0.3.1", "0.3.1-20261020.7", "0.3.1+build.3"] {
+        assert_eq!(newer(current).as_deref(), Some(""), "{current}");
+    }
+    assert_eq!(newer("0.3.0-beta.1").as_deref(), Some("0.3.1"));
+    for unreadable in ["latest", "0.1", ""] {
+        assert_eq!(newer(unreadable), None, "{unreadable}");
+    }
+}
+
+#[test]
+fn invalid_saved_version_resets_without_showing_notes() {
+    let entries = parse_changelog(SAMPLE);
+    let update = startup_changelog(&entries, Some("latest"), false);
+    assert_eq!(update, StartupChangelog { markdown: None, record_version: true, report_install: false });
 }
 
 #[test]
@@ -116,4 +129,128 @@ fn pi_rust_links_resolve_from_the_repository_root() {
         normalize_changelog_links("[Docs](docs/caf\u{e9}.md?plain=1)", "0.2.0"),
         "[Docs](https://github.com/yannelli/pi-rust/blob/v0.2.0/docs/caf%C3%A9.md?plain=1)"
     );
+}
+
+mod extension_changelog {
+    use serde_json::json;
+
+    use super::*;
+    use crate::resources::source_info::SourceScope;
+
+    const CHANGELOG: &str = "# Changelog\n\n## [Unreleased]\n\n- Not released yet\n\n## [1.2.0]\n\n- Added feature B\n\n## [1.1.0]\n\n- Added feature A\n\n## [1.0.0]\n\n- Initial release\n";
+
+    struct Package {
+        _temp: tempfile::TempDir,
+        root: std::path::PathBuf,
+        source_info: SourceInfo,
+        settings: SettingsManager,
+    }
+
+    impl Package {
+        fn new() -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().join("pkg");
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("CHANGELOG.md"), CHANGELOG).unwrap();
+            let source_info = SourceInfo {
+                path: root.join("a.ts").display().to_string(),
+                source: "npm:pi-demo-extension".into(),
+                scope: SourceScope::User,
+                origin: SourceOrigin::Package,
+                base_dir: Some(root.display().to_string()),
+                changelog_path: Some(root.join("CHANGELOG.md").display().to_string()),
+            };
+            Self { _temp: temp, root, source_info, settings: SettingsManager::in_memory(json!({})) }
+        }
+
+        fn write_package(&self, version: &str) {
+            let package = json!({"name": "pi-demo-extension", "version": version});
+            std::fs::write(self.root.join("package.json"), package.to_string()).unwrap();
+        }
+
+        fn display_with(&self, has_messages: bool) -> Vec<ExtensionChangelogUpdate> {
+            // Two extensions from the same package must only produce one changelog section.
+            let second = SourceInfo { path: self.root.join("b.ts").display().to_string(), ..self.source_info.clone() };
+            extension_changelog_updates([&self.source_info, &second], has_messages, &self.settings)
+        }
+
+        fn display(&self) -> Vec<ExtensionChangelogUpdate> {
+            self.display_with(false)
+        }
+
+        fn seen_version(&self) -> Option<String> {
+            let key = get_source_package_key(&self.source_info.source, self.source_info.scope);
+            self.settings.extension_changelog_version(&key)
+        }
+    }
+
+    #[test]
+    fn records_the_version_on_first_launch_without_showing_the_changelog() {
+        let package = Package::new();
+        package.write_package("1.0.0");
+        assert_eq!(package.display(), []);
+        assert_eq!(package.seen_version().as_deref(), Some("1.0.0"));
+        assert_eq!(
+            package.settings.global_settings().extension_changelog_versions,
+            Some([(r#"{"source":"npm:pi-demo-extension","scope":"user"}"#.to_string(), "1.0.0".to_string())].into())
+        );
+    }
+
+    #[test]
+    fn shows_entries_newer_than_the_last_seen_version_headed_by_package_name() {
+        let package = Package::new();
+        package.write_package("1.0.0");
+        package.display();
+        package.write_package("1.2.0");
+        assert_eq!(
+            package.display(),
+            [ExtensionChangelogUpdate {
+                name: "pi-demo-extension".into(),
+                version: "1.2.0".into(),
+                markdown:
+                    "## pi-demo-extension [1.2.0]\n\n- Added feature B\n\n## pi-demo-extension [1.1.0]\n\n- Added feature A"
+                        .into(),
+            }]
+        );
+        assert_eq!(package.seen_version().as_deref(), Some("1.2.0"));
+        assert_eq!(package.display(), []);
+    }
+
+    #[test]
+    fn extension_changelog_shows_prereleases_once_and_replaces_invalid_versions() {
+        let package = Package::new();
+        package.write_package("1.0.0");
+        package.display();
+        package.write_package("1.2.0-20261020.7");
+        assert_eq!((package.display().len(), package.display().len()), (1, 0));
+
+        package.write_package("1.0.0");
+        let key = get_source_package_key(&package.source_info.source, package.source_info.scope);
+        package.settings.set_extension_changelog_version(&key, "latest");
+        assert_eq!(package.display(), []);
+        assert_eq!(package.seen_version().as_deref(), Some("1.0.0"));
+    }
+
+    #[test]
+    fn skips_resumed_sessions() {
+        let package = Package::new();
+        package.write_package("1.0.0");
+        package.display();
+        package.write_package("1.2.0");
+        assert_eq!(package.display_with(true), []);
+        assert_eq!(package.seen_version().as_deref(), Some("1.0.0"));
+    }
+
+    #[test]
+    fn ignores_non_package_extensions_and_packages_without_a_changelog() {
+        let mut package = Package::new();
+        package.write_package("1.0.0");
+        package.source_info.origin = SourceOrigin::TopLevel;
+        assert_eq!(package.display(), []);
+
+        package.source_info.origin = SourceOrigin::Package;
+        package.source_info.changelog_path = None;
+        assert_eq!(package.display(), []);
+        assert_eq!(package.seen_version(), None);
+    }
 }

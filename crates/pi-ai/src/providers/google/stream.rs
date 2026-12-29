@@ -29,9 +29,14 @@ pub(crate) fn map_stop_reason(reason: &str) -> Result<StopReason, String> {
         | "OTHER"
         | "LANGUAGE"
         | "MALFORMED_FUNCTION_CALL"
+        | "MALFORMED_RESPONSE"
         | "UNEXPECTED_TOOL_CALL"
         | "TOO_MANY_TOOL_CALLS"
-        | "NO_IMAGE" => Ok(StopReason::Error),
+        | "NO_IMAGE"
+        | "MISSING_THOUGHT_SIGNATURE"
+        | "ESCALATION"
+        | "PUP_LIMITED_DISABLED"
+        | "MODEL_ARMOR" => Ok(StopReason::Error),
         other => Err(format!("Unhandled stop reason: {other}")),
     }
 }
@@ -62,10 +67,10 @@ impl GoogleStream {
                 return Err(format!("got status: {}. {chunk}", error["status"].as_str().unwrap_or_default()));
             }
         }
-        if out.message.response_id.is_none()
+        if out.message().response_id.is_none()
             && let Some(id) = chunk["responseId"].as_str().filter(|id| !id.is_empty())
         {
-            out.message.response_id = Some(id.to_string());
+            out.message_mut().response_id = Some(id.to_string());
         }
         let candidate = &chunk["candidates"][0];
         for part in candidate.pointer("/content/parts").and_then(Value::as_array).into_iter().flatten() {
@@ -77,9 +82,9 @@ impl GoogleStream {
             }
         }
         if let Some(reason) = candidate["finishReason"].as_str() {
-            out.message.raw_stop_reason = Some(reason.to_string());
+            out.message_mut().raw_stop_reason = Some(reason.to_string());
             let mut stop = map_stop_reason(reason)?;
-            if stop == StopReason::Stop && out.message.tool_calls().next().is_some() {
+            if stop == StopReason::Stop && out.message().tool_calls().next().is_some() {
                 stop = StopReason::ToolUse;
             }
             self.stop = Some(stop);
@@ -95,7 +100,7 @@ impl GoogleStream {
                 ..Usage::default()
             };
             usage.apply_cost(&model.cost);
-            out.message.usage = usage;
+            out.set_usage(usage);
         }
         Ok(())
     }
@@ -104,7 +109,7 @@ impl GoogleStream {
         let thinking = part["thought"] == true;
         let open_kind = self
             .current
-            .and_then(|index| out.message.content.get(index))
+            .and_then(|index| out.message().content.get(index))
             .map(|block| matches!(block, ContentBlock::Thinking { .. }));
         if open_kind != Some(thinking) {
             self.close_current(out);
@@ -117,34 +122,14 @@ impl GoogleStream {
         }
         let Some(content_index) = self.current else { return };
         let signature = part["thoughtSignature"].as_str().filter(|signature| !signature.is_empty());
-        match &mut out.message.content[content_index] {
-            ContentBlock::Thinking { thinking, thinking_signature, .. } => {
-                thinking.push_str(text);
-                if let Some(signature) = signature {
-                    *thinking_signature = Some(signature.to_string());
-                }
-            }
-            ContentBlock::Text { text: block_text, text_signature } => {
-                block_text.push_str(text);
-                if let Some(signature) = signature {
-                    *text_signature = Some(signature.to_string());
-                }
-            }
-            _ => {}
-        }
-        let delta = text.to_string();
-        if thinking {
-            out.emit(|partial| AssistantMessageEvent::ThinkingDelta { content_index, delta, partial });
-        } else {
-            out.emit(|partial| AssistantMessageEvent::TextDelta { content_index, delta, partial });
-        }
+        out.append(content_index, text, signature);
     }
 
     fn function_call(&mut self, out: &mut Emitter, part: &Value, call: &Value) {
         self.close_current(out);
         let name = call["name"].as_str().unwrap_or_default().to_string();
         let provided = call["id"].as_str().filter(|id| !id.is_empty());
-        let duplicate = provided.is_some_and(|id| out.message.tool_calls().any(|existing| existing.id == id));
+        let duplicate = provided.is_some_and(|id| out.message().tool_calls().any(|existing| existing.id == id));
         let id = match provided {
             Some(id) if !duplicate => id.to_string(),
             _ => format!("{name}_{}_{}", now_ms(), TOOL_CALL_COUNTER.fetch_add(1, Ordering::Relaxed) + 1),
@@ -164,7 +149,7 @@ impl GoogleStream {
         self.close_current(out);
         match self.stop {
             None => Err(format!("{} stream ended without a finish reason", self.label)),
-            Some(StopReason::Error | StopReason::Aborted) => Err(match &out.message.raw_stop_reason {
+            Some(StopReason::Error | StopReason::Aborted) => Err(match &out.message().raw_stop_reason {
                 Some(raw) => format!("Provider stopped with: {raw}"),
                 None => "An unknown error occurred".into(),
             }),

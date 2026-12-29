@@ -27,6 +27,7 @@ pub struct ToolDescriptor {
     pub has_prepare_arguments: bool,
     pub has_prepare_loadout: bool,
     pub has_reaches_tools: bool,
+    pub has_direct_call_error: bool,
     pub has_render_call: bool,
     pub has_render_result: bool,
     pub source_info: Value,
@@ -65,6 +66,14 @@ pub struct ShortcutInfo {
     pub shortcut: String,
     pub description: Option<String>,
     pub extension_path: String,
+    /// `emptyEditor`: the shortcut runs only while the editor is empty.
+    pub when: Option<String>,
+}
+
+impl ShortcutInfo {
+    pub fn needs_empty_editor(&self) -> bool {
+        self.when.as_deref() == Some("emptyEditor")
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]

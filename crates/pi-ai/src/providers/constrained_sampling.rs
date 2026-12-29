@@ -86,6 +86,10 @@ fn make_node_strict(schema: &mut Value, check: Option<UnsupportedKeywordCheck>) 
     {
         return unsupported(format!("{key}: {value} is unsupported"));
     }
+    // OpenAI strict mode rejects nodes without a type; a bare enum counts as typed, a bare const does not.
+    if !node.contains_key("type") && !node.contains_key("anyOf") && !node.contains_key("enum") {
+        return unsupported("schemas without a type are unsupported");
+    }
     if let Some(any_of) = node.get_mut("anyOf") {
         let Some(variants) = any_of.as_array_mut().filter(|variants| !variants.is_empty()) else {
             return unsupported("anyOf must contain at least one schema");
@@ -175,19 +179,6 @@ fn config_type(tool: &Tool) -> Option<&str> {
 pub fn prefers_json_schema_strict_sampling(tool: &Tool) -> bool {
     config_type(tool) == Some("json_schema")
         && tool.constrained_sampling.as_ref().and_then(|config| config.get("strict")?.as_str()) == Some("prefer")
-}
-
-/// Claude (Anthropic API and Bedrock) rejects strict tools over its limits with one of these messages.
-/// Observed limits: 20 strict tools, and 16 optional or union-typed parameters across all strict tools.
-const STRICT_TOOL_LIMIT_ERROR_MESSAGES: [&str; 3] = [
-    "The compiled grammar is too large",
-    "Too many strict tools (",
-    "Schemas contains too many parameters with union types (",
-];
-
-/// Whether a provider error message says the request's strict tools exceed the provider's limits.
-pub fn is_strict_tool_limit_error_message(message: &str) -> bool {
-    STRICT_TOOL_LIMIT_ERROR_MESSAGES.iter().any(|limit| message.contains(limit))
 }
 
 /// Whether a JSON-schema tool is sent in strict mode: `Some(true)` for strict, `None` to

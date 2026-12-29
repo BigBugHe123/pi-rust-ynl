@@ -374,7 +374,8 @@ async fn strict_tools_send_the_full_schema_only_when_supported() {
         "additionalProperties": false, "title": "LookupInput"});
     let tool = first_tool(Tool::new("lookup", "Look up a value", legacy)).await;
     assert!(tool.get("strict").is_none());
-    let expected = json!({"type": "object", "properties": {"value": {"type": "string"}}, "required": ["value"]});
+    let expected = json!({"type": "object", "properties": {"value": {"type": "string"}}, "required": ["value"],
+        "additionalProperties": false});
     assert_eq!(tool["input_schema"], expected);
     let strict = first_tool(strict_tool(json!({"type": "object", "title": "StrictLookupInput",
         "properties": {"value": {"type": "string"}, "optional": {"type": "number"}}, "required": ["value"]})))
@@ -400,6 +401,51 @@ async fn strict_tools_send_the_full_schema_only_when_supported() {
         "url": {"type": "string", "format": "uri"},
         "tags": {"type": "array", "items": {"type": "string"}, "minItems": 1}}});
     assert_eq!(first_tool(strict_tool(supported)).await["strict"], true);
+}
+
+#[tokio::test]
+async fn non_strict_tools_keep_local_schema_references_resolvable() {
+    let schema = json!({
+        "type": "object",
+        "properties": {
+            "message": {"$ref": "#/$defs/Message"},
+            "format": {"anyOf": [{"$ref": "#/definitions/Format"}, {"type": "null"}]}
+        },
+        "required": ["message"],
+        "$defs": {"Message": {"oneOf": [
+            {"type": "object", "properties": {"kind": {"const": "advisory"}, "text": {"type": "string"}}, "required": ["kind", "text"]},
+            {"type": "object", "properties": {"kind": {"const": "stop"}, "text": {"type": "string"}}, "required": ["kind", "text"]}
+        ]}},
+        "definitions": {"Format": {"type": "string", "enum": ["routing", "raw"]}}
+    });
+    let tool = first_tool(Tool::new("send", "Send a message", schema.clone())).await;
+    assert!(tool.get("strict").is_none());
+    assert_eq!(tool["input_schema"], schema);
+}
+
+#[tokio::test]
+async fn non_strict_tools_keep_any_root_additional_properties() {
+    for value in [json!(false), json!(true), json!({"type": "string"})] {
+        let schema = json!({"type": "object", "properties": {}, "required": [], "additionalProperties": value});
+        let tool = first_tool(Tool::new("lookup", "Look up a value", schema.clone())).await;
+        assert!(tool.get("strict").is_none());
+        assert_eq!(tool["input_schema"], schema);
+    }
+}
+
+#[tokio::test]
+async fn non_strict_tools_keep_the_declared_dialect_and_tuple_items() {
+    let schema = json!({
+        "$schema": "http://json-schema.org/draft-07/schema#",
+        "type": "object",
+        "properties": {"pair": {
+            "type": "array", "items": [{"type": "string"}, {"type": "string"}], "minItems": 2, "maxItems": 2
+        }},
+        "required": ["pair"]
+    });
+    let tool = first_tool(Tool::new("lookup", "Look up a value", schema.clone())).await;
+    assert!(tool.get("strict").is_none());
+    assert_eq!(tool["input_schema"], schema);
 }
 
 #[tokio::test]
@@ -487,4 +533,43 @@ async fn thinking_from_another_model_is_dropped() {
         let body = capture_payload(&AnthropicMessages, &model(json!({})), &context(messages), options.clone()).await;
         assert_eq!(body["messages"][1]["content"], expected, "{source}");
     }
+}
+
+/// Copilot passes per-message effort and `tool_addition` blocks through, so thinking level and
+/// tool changes keep the prompt cache, and Claude models declare Anthropic's cache lifetimes
+/// (upstream #12316).
+#[tokio::test]
+async fn catalog_copilot_claude_models_keep_effort_and_tool_changes_in_the_conversation() {
+    let copilot: Vec<Model> = crate::models::builtin_models()
+        .iter()
+        .filter(|model| model.provider == "github-copilot" && model.api == API)
+        .cloned()
+        .collect();
+    assert!(copilot.len() > 5, "{} Copilot Claude models", copilot.len());
+    let lifetimes = std::collections::BTreeMap::from([("long".to_string(), 3600.0), ("short".to_string(), 300.0)]);
+    for model in &copilot {
+        assert_eq!(model.prompt_cache.as_ref(), Some(&lifetimes), "{}", model.id);
+    }
+    let find = |id: &str| copilot.iter().find(|model| model.id == id).cloned().unwrap();
+    let options = StreamOptions {
+        api_key: Some("tid_copilot".into()),
+        reasoning: Some(crate::types::ThinkingLevel::High),
+        ..options()
+    };
+    let request = sent(find("claude-opus-5.5"), &context(in_place_messages()), options.clone()).await;
+    let betas = &request.headers["anthropic-beta"];
+    for beta in ["inline-tools-2026-09-15", "mid-conversation-output-config-2026-07-01"] {
+        assert!(betas.contains(beta), "{betas}");
+    }
+    let body = request.body;
+    assert_eq!(names(&body["tools"]), ["base_tool", "__pi_deferred_placeholder__"]);
+    let messages = body["messages"].as_array().unwrap();
+    let blocks = messages.iter().filter_map(|message| message["content"].as_array()).flatten();
+    assert!(blocks.clone().any(|block| block["type"] == "tool_addition"));
+    assert!(messages.iter().any(|message| message["output_config"] == json!({"effort": "high"})));
+    // Claude Sonnet 4.6 takes neither, so the tool change rewrites the top-level list.
+    let body = sent(find("claude-sonnet-4.6"), &context(in_place_messages()), options).await.body;
+    assert_eq!(names(&body["tools"]), ["base_tool", "late_tool"]);
+    let messages = body["messages"].as_array().unwrap();
+    assert!(messages.iter().all(|message| message["role"] != "system"));
 }

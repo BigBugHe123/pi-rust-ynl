@@ -3,7 +3,7 @@
 //! and `classifier-models` tests).
 
 use pi_ai::Model;
-use pi_ai::ThinkingLevel::{High, Low, Max, Medium, Minimal, Xhigh};
+use pi_ai::ThinkingLevel::{High, Low, Max, Medium, Minimal, Persistent, Ultra, Ultracode, Xhigh};
 use pi_ai::models::builtin_models;
 use pi_ai::simple_options::supported_thinking_levels;
 use serde_json::json;
@@ -46,14 +46,22 @@ fn gpt_6_1_terra_supports_off_but_not_minimal_with_official_metadata() {
 }
 
 #[test]
-fn gpt_6_2_rejects_off_and_minimal_with_official_metadata() {
+fn gpt_6_2_and_6_3_reject_off_and_minimal_with_official_metadata() {
     let levels = [Low, Medium, High, Xhigh, Max];
-    let models = [("gpt-6.2-astra", (8.0, 40.0, 0.4, 10.0), 272_000), ("gpt-6.2-sol", (2.0, 10.0, 0.1, 2.5), 500_000)];
-    for (id, (input, output, cache_read, cache_write), codex_context_window) in models {
+    let models = [
+        ("gpt-6.2-astra", (8.0, 40.0, 0.4, 10.0), 272_000, 1_050_000),
+        ("gpt-6.2-sol", (2.0, 10.0, 0.1, 2.5), 500_000, 1_050_000),
+        ("gpt-6.3-astra", (8.0, 40.0, 0.4, 10.0), 272_000, 272_000),
+    ];
+    for (id, (input, output, cache_read, cache_write), codex_context_window, azure_context_window) in models {
         for provider in ["openai", "azure", "openai-codex"] {
             let model = find(provider, id, "chat");
-            let expected =
+            let mut expected =
                 if provider == "openai-codex" { [&[Minimal][..], &levels].concat() } else { levels.to_vec() };
+            expected.push(Ultra);
+            if id == "gpt-6.3-astra" {
+                expected.push(Persistent);
+            }
             assert_eq!(supported_thinking_levels(model), expected, "{provider}/{id}");
             assert_eq!(level(model, "off"), Some(None), "{provider}/{id}");
             let cost = &model.cost;
@@ -69,7 +77,7 @@ fn gpt_6_2_rejects_off_and_minimal_with_official_metadata() {
             );
             let context_window = match provider {
                 "openai-codex" => codex_context_window,
-                "azure" => 1_050_000,
+                "azure" => azure_context_window,
                 _ => 272_000,
             };
             assert_eq!((model.context_window, model.max_tokens), (context_window, 128_000), "{provider}/{id}");
@@ -91,6 +99,17 @@ fn gpt_6_2_rejects_off_and_minimal_with_official_metadata() {
         assert_eq!(openai.compat.as_ref().unwrap()["supportsMidConvoEffort"], json!(true), "{id}");
         assert_eq!(openai.prompt_cache, None, "{id}: no cache warming from the documented TTL alone");
     }
+}
+
+#[test]
+fn openai_codex_gpt_6_models_take_thinking_level_changes_as_configuration_updates() {
+    let ids = ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6.2-astra"];
+    for id in ids.into_iter().chain(["gpt-6.2-sol", "gpt-6.3-astra"]) {
+        let codex = find("openai-codex", id, "chat");
+        assert_eq!(codex.compat.as_ref().unwrap()["supportsMidConvoEffort"], json!(true), "{id}");
+    }
+    let older = find("openai-codex", "gpt-5.6-sol", "chat");
+    assert!(older.compat.as_ref().is_none_or(|compat| compat.get("supportsMidConvoEffort").is_none()));
 }
 
 #[test]
@@ -184,6 +203,23 @@ fn claude_fable_5_2_uses_per_message_effort_like_fable_5_1() {
     assert_eq!(fallbacks, [&json!("claude-opus-5")]);
     let openrouter = find("openrouter", "anthropic/claude-fable-5.2", "chat");
     assert_eq!(openrouter.compat.as_ref().unwrap()["supportsMidConvoEffort"], json!(true));
+}
+
+#[test]
+fn claude_opus_and_sonnet_5_6_have_always_on_managed_effort_levels_and_official_pricing() {
+    for (id, price) in [("claude-opus-5-6", (4.0, 20.0, 0.2, 5.0)), ("claude-sonnet-5-6", (2.0, 10.0, 0.1, 2.5))] {
+        let model = find("anthropic", id, "chat");
+        let cost = &model.cost;
+        assert_eq!((cost.input, cost.output, cost.cache_read, cost.cache_write), price, "{id}");
+        assert_eq!((model.context_window, model.max_tokens), (1_000_000, 128_000), "{id}");
+        let compat = model.compat.as_ref().unwrap();
+        let flags = ["forceAdaptiveThinking", "supportsMidConvoEffort", "supportsMidConvoSystemMessages"];
+        for flag in flags.into_iter().chain(["supportsMidConvoToolChanges"]) {
+            assert_eq!(compat[flag], json!(true), "{id} {flag}");
+        }
+        assert_eq!(compat["supportsTemperature"], json!(false), "{id}");
+        assert_eq!(supported_thinking_levels(model), [Low, Medium, High, Xhigh, Max, Ultracode], "{id}");
+    }
 }
 
 #[test]

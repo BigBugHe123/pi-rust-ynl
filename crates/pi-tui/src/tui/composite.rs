@@ -46,15 +46,23 @@ pub fn composite_tui_line(
     if visible_width(&result) <= total_width { result } else { slice_by_column(&result, 0, total_width, true) }
 }
 
-/// Normalizes each non-image line and appends a full reset so styles never leak to the next row
-/// (upstream `applyLineResets`).
+/// Normalizes each non-image line, drops cursor markers, and appends a full reset so styles never
+/// leak to the next row (upstream `applyLineResets`).
 pub fn normalize_line_resets(lines: &mut [String]) {
-    for line in lines.iter_mut() {
-        if !is_image_line(line) {
-            let mut normalized = normalize_terminal_output(line);
-            normalized.push_str(SEGMENT_RESET);
-            *line = normalized;
-        }
+    lines.iter_mut().for_each(normalize_line_reset);
+}
+
+/// [`normalize_line_resets`] for one line.
+pub(crate) fn normalize_line_reset(line: &mut String) {
+    if !is_image_line(line) {
+        // Cursor markers are internal render metadata and must never reach terminal output.
+        let mut normalized = if line.contains(CURSOR_MARKER) {
+            normalize_terminal_output(&line.replace(CURSOR_MARKER, ""))
+        } else {
+            normalize_terminal_output(line)
+        };
+        normalized.push_str(SEGMENT_RESET);
+        *line = normalized;
     }
 }
 
@@ -64,7 +72,9 @@ pub fn extract_cursor_position(lines: &mut [String], height: usize) -> Option<(u
     for row in (viewport_top..lines.len()).rev() {
         if let Some(index) = lines[row].find(CURSOR_MARKER) {
             let col = visible_width(&lines[row][..index]);
-            lines[row].replace_range(index..index + CURSOR_MARKER.len(), "");
+            // Strip all markers from the selected line. The first marker determines the
+            // hardware cursor position; any others are stale internal sentinels.
+            lines[row] = lines[row].replace(CURSOR_MARKER, "");
             return Some((row, col));
         }
     }
@@ -74,15 +84,15 @@ pub fn extract_cursor_position(lines: &mut [String], height: usize) -> Option<(u
 /// Turns fake cursor markers into reverse video. With the hardware cursor shown, a fake cursor
 /// right after the cursor marker is dropped because the terminal draws the cursor there.
 pub fn resolve_fake_cursors(lines: Vec<String>, show_hardware_cursor: bool) -> Vec<String> {
-    lines
-        .into_iter()
-        .map(|line| {
-            if !line.contains(FAKE_CURSOR_START) {
-                return line;
-            }
-            let resolved =
-                if show_hardware_cursor { FOCUSED_FAKE_CURSOR.replace(&line, "${1}${2}").into_owned() } else { line };
-            resolved.replace(FAKE_CURSOR_START, "\x1b[7m").replace(FAKE_CURSOR_END, "\x1b[27m")
-        })
-        .collect()
+    lines.into_iter().map(|line| resolve_fake_cursor(line, show_hardware_cursor)).collect()
+}
+
+/// [`resolve_fake_cursors`] for one line.
+pub(crate) fn resolve_fake_cursor(line: String, show_hardware_cursor: bool) -> String {
+    if !line.contains(FAKE_CURSOR_START) {
+        return line;
+    }
+    let resolved =
+        if show_hardware_cursor { FOCUSED_FAKE_CURSOR.replace(&line, "${1}${2}").into_owned() } else { line };
+    resolved.replace(FAKE_CURSOR_START, "\x1b[7m").replace(FAKE_CURSOR_END, "\x1b[27m")
 }

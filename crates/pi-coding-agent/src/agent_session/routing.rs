@@ -4,7 +4,8 @@
 
 use std::sync::{Arc, Weak};
 
-use pi_agent::{AgentRequestUpdate, StreamFn};
+use pi_agent::{AgentContext, AgentRequestUpdate, StreamFn};
+use pi_ai::simple_options::effort_thinking_level;
 use pi_ai::{Message, Model, StopReason, ThinkingLevel, error_stream};
 use tokio_util::sync::CancellationToken;
 
@@ -93,18 +94,22 @@ impl AgentSession {
 
     /// The request context and, under a virtual selection, the routed model. A routing failure
     /// keeps the virtual model, whose request then ends with the error response.
-    pub(crate) async fn prepare_request_update(&self, cancel: CancellationToken) -> AgentRequestUpdate {
+    pub(crate) async fn prepare_request_update(
+        &self,
+        current: &AgentContext,
+        cancel: CancellationToken,
+    ) -> AgentRequestUpdate {
         let failed = lock(&self.state).failed_response.take();
-        let mut context = self.projected_context();
+        let mut context = self.projected_context_unless(current);
         let (model, thinking_level) = self.with_state(|state| (state.model.clone(), state.thinking_level));
         if !is_virtual_model(&model) {
-            return AgentRequestUpdate { context: Some(context), ..AgentRequestUpdate::default() };
+            return AgentRequestUpdate { context, ..AgentRequestUpdate::default() };
         }
+        let messages = context.as_ref().map_or(&current.messages, |context| &context.messages);
         // Only messages the user wrote start a turn; extension messages can follow them.
-        let start = context.messages.iter().rposition(|message| matches!(message, Message::Assistant(_)));
-        let user_turn = context.messages[start.map_or(0, |index| index + 1)..]
-            .iter()
-            .any(|message| matches!(message, Message::User(_)));
+        let start = messages.iter().rposition(|message| matches!(message, Message::Assistant(_)));
+        let user_turn =
+            messages[start.map_or(0, |index| index + 1)..].iter().any(|message| matches!(message, Message::User(_)));
         let reason = match (&failed, user_turn) {
             (Some(_), _) => ModelRouteReason::Retry,
             (None, true) => ModelRouteReason::User,
@@ -114,13 +119,13 @@ impl AgentSession {
             let session = self.session_manager();
             get_virtual_model_state(&session.get_branch(None), &model.provider, &model.id)
         };
-        let messages = crate::messages::convert_to_llm(&context.messages);
+        let messages = crate::messages::convert_to_llm(messages);
         let options = RouteOptions { reason, thinking_level, cancel, failed, state };
         let route = match self.model_runtime().resolve_model(&model, messages, options).await {
             Ok(route) => route,
             Err(error) => {
                 lock(&self.state).route_failure = Some(format!("{error:#}"));
-                return AgentRequestUpdate { context: Some(context), ..AgentRequestUpdate::default() };
+                return AgentRequestUpdate { context, ..AgentRequestUpdate::default() };
             }
         };
         if let Some(state) = &route.state {
@@ -138,13 +143,9 @@ impl AgentSession {
         let exceeds = exceeds_compaction_threshold(&self.session_manager(), &route.model, &settings);
         if exceeds {
             self.run_auto_compaction(CompactionReason::Threshold, false).await;
-            context = self.projected_context();
+            context = Some(self.projected_context());
         }
-        AgentRequestUpdate {
-            context: Some(context),
-            model: Some(route.model),
-            thinking_level: Some(route.thinking_level),
-        }
+        AgentRequestUpdate { context, model: Some(route.model), thinking_level: Some(route.thinking_level) }
     }
 
     /// The model and thinking level of a summary: a virtual selection is routed (`direct`)
@@ -154,8 +155,9 @@ impl AgentSession {
         model: &Model,
         cancel: &CancellationToken,
     ) -> anyhow::Result<(Model, ThinkingLevel)> {
+        // A summary is one request, so a thinking mode reasons at its effort.
         if !is_virtual_model(model) {
-            return Ok((model.clone(), self.thinking_level()));
+            return Ok((model.clone(), effort_thinking_level(model, self.thinking_level())));
         }
         let mut options = RouteOptions::new(ModelRouteReason::Direct, self.thinking_level());
         options.cancel = cancel.clone();
@@ -163,7 +165,8 @@ impl AgentSession {
         let route = self.model_runtime().resolve_model(model, messages, options).await?;
         let routed = RoutedModel { model: route.model.clone(), thinking_level: Some(route.thinking_level) };
         self.emit(&AgentSessionEvent::ModelRouted { route: &routed, reason: ModelRouteReason::Direct });
-        Ok((route.model, route.thinking_level))
+        let thinking_level = effort_thinking_level(&route.model, route.thinking_level);
+        Ok((route.model, thinking_level))
     }
 
     /// The agent loop's stream function: requests whose routing failed end with that error, and

@@ -223,6 +223,8 @@ const RETRYABLE_PATTERNS: &[&str] = &[
     "admission ceiling",
     "rate.?limit",
     "too many requests",
+    // Bedrock `formatBedrockError` prefix for ThrottlingException; anchored to the message start.
+    "^throttling error:",
     // OpenAI 429 `slow_down` (Codex) and Alibaba Qwen throttling.
     "rate increased too quickly",
     // Status codes must not be part of a longer word or number, e.g. a request id or byte count.
@@ -243,6 +245,8 @@ const RETRYABLE_PATTERNS: &[&str] = &[
     "upstream_stream_read_error",
     "stream was interrupted",
     "http/?2 stream failed",
+    // Gateway wording such as "upstream_error: upstream SSE stream failed".
+    "upstream.?sse.?stream.?failed",
     "network.?error",
     "connection.?error",
     "connection.?refused",
@@ -268,6 +272,9 @@ const RETRYABLE_PATTERNS: &[&str] = &[
     "timed? out",
     "timeout",
     "terminated",
+    // Claude 5.6 and later output that never matched a strict schema. The request is valid and a new attempt can
+    // succeed; the Anthropic provider also sends the session's preferred strict tools non-strict.
+    "schema_enforcement_failed",
     "websocket.?closed",
     "websocket.?error",
     // The Codex 60-minute WebSocket lifetime limit; a retry opens a fresh connection.
@@ -278,6 +285,8 @@ const RETRYABLE_PATTERNS: &[&str] = &[
     "http2 request did not get a response",
     // OpenRouter ends a stream with `finish_reason: "error"` when its provider fails mid-stream.
     "provider finish_reason: error",
+    // Gemini's transient `MALFORMED_RESPONSE` stop on the native Google adapters.
+    "provider stopped with: malformed_response",
     "returned an empty response",
     "stopped before completing the response",
     // Codex CLI mid-stream disconnect, relayed by proxies that wrap the Codex CLI.

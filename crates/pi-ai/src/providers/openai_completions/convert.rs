@@ -6,9 +6,9 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 
 use super::compat::Compat;
-use super::reasoning_details::{parse_legacy_encrypted_detail, parse_reasoning_details};
+use super::reasoning_details::{ThinkingSignature, decode_thinking_signature, parse_legacy_encrypted_detail};
 use crate::providers::common::{
-    data_url, has_images, sanitize_id, short_hash, take_chars, tool_result_text, transform_messages,
+    data_url, has_images, sanitize_id, short_hash, take_chars, tool_result_text, transformed_messages,
 };
 use crate::providers::constrained_sampling::{
     grammar_tool_input, json_schema_tool_parameters, resolve_grammar_constrained_sampling,
@@ -78,7 +78,7 @@ pub(super) fn convert_messages(
     compat: &Compat,
     grammar: &GrammarInputs,
 ) -> Result<Vec<Value>, String> {
-    let transformed = transform_messages(messages, model, &|id, _| normalize_tool_call_id(model, id));
+    let transformed = transformed_messages(messages, model, &|id, _| normalize_tool_call_id(model, id));
     let folded = resolve_transcript_tools(messages, compat.tool_support()).folded_system_messages;
     let mut system_index = 0;
     let instruction_role = if model.reasoning && compat.supports_developer_role { "developer" } else { "system" };
@@ -96,7 +96,7 @@ pub(super) fn convert_messages(
         match message {
             Message::System(system) => {
                 let added = system.tools_added.as_deref().unwrap_or_default();
-                // `transform_messages` keeps system messages in order, so their position matches the transcript.
+                // `transformed_messages` keeps system messages in order, so their position matches the transcript.
                 let anchors = system_index >= folded;
                 system_index += 1;
                 if anchors && !added.is_empty() {
@@ -129,7 +129,7 @@ pub(super) fn convert_messages(
                     last_role = Some("assistant");
                 }
             }
-            // Dropped by `transform_messages`.
+            // Dropped by `transformed_messages`.
             Message::Custom(_) => {}
             Message::ToolResult(_) => {
                 let mut images = Vec::new();
@@ -218,12 +218,10 @@ fn convert_assistant(
             _ => {}
         }
     }
-    let details = thinking.iter().find_map(|(_, signature)| parse_reasoning_details(*signature)).or_else(|| {
-        let legacy: Vec<Value> =
-            calls.iter().filter_map(|call| parse_legacy_encrypted_detail(call.thought_signature.as_deref())).collect();
-        (!legacy.is_empty()).then_some(legacy)
-    });
-    let empty_content = if compat.requires_assistant_after_tool_result { json!("") } else { Value::Null };
+    let replay = resolve_reasoning_replay(&thinking, &calls);
+    // Some providers don't accept null content; send an empty string instead.
+    let non_null = compat.requires_assistant_after_tool_result || compat.requires_non_null_assistant_content;
+    let empty_content = if non_null { json!("") } else { Value::Null };
     let mut message = json!({"role": "assistant", "content": empty_content});
     let visible: Vec<&(&str, Option<&str>)> = thinking.iter().filter(|(text, _)| !text.trim().is_empty()).collect();
     if !visible.is_empty() && compat.requires_thinking_as_text {
@@ -235,14 +233,18 @@ fn convert_assistant(
         if !joined.is_empty() {
             message["content"] = json!(joined);
         }
-        if let (Some((_, signature)), None) = (visible.first(), &details) {
-            let field = match *signature {
-                Some("reasoning") if model.provider == "opencode-go" => Some("reasoning_content"),
-                other => other,
-            };
-            if let Some(field) = field.filter(|field| REASONING_FIELDS.contains(field)) {
-                message[field] = json!(visible.iter().map(|(text, _)| *text).collect::<Vec<_>>().join("\n"));
-            }
+        // reasoning_details is the structured alternative to a raw reasoning field.
+        let field = match &replay {
+            Some(ThinkingSignature::Field(field)) => Some(*field),
+            Some(ThinkingSignature::Opaque { field, .. }) => *field,
+            _ => None,
+        };
+        let field = match field {
+            Some("reasoning") if model.provider == "opencode-go" => Some("reasoning_content"),
+            other => other,
+        };
+        if let Some(field) = field.filter(|_| !visible.is_empty()) {
+            message[field] = json!(visible.iter().map(|(text, _)| *text).collect::<Vec<_>>().join("\n"));
         }
     }
     if !calls.is_empty() {
@@ -250,8 +252,10 @@ fn convert_assistant(
             calls.iter().map(|call| convert_tool_call(call, grammar)).collect();
         message["tool_calls"] = Value::Array(tool_calls?);
     }
-    if let Some(details) = details {
-        message["reasoning_details"] = Value::Array(details);
+    match replay {
+        Some(ThinkingSignature::Details(details)) => message["reasoning_details"] = Value::Array(details),
+        Some(ThinkingSignature::Opaque { opaque, .. }) => message["reasoning_opaque"] = json!(opaque),
+        _ => {}
     }
     if compat.requires_reasoning_content && model.reasoning && message.get("reasoning_content").is_none() {
         message["reasoning_content"] = json!("");
@@ -262,6 +266,31 @@ fn convert_assistant(
         _ => false,
     };
     Ok((has_content || !calls.is_empty()).then_some(message))
+}
+
+/// The reasoning replay data of one assistant message: the first `reasoning_details` (or, for older
+/// sessions, the encrypted details on its tool calls), else the latest Copilot `reasoning_opaque`,
+/// else the reasoning field of the first thinking block with text.
+fn resolve_reasoning_replay(thinking: &[(&str, Option<&str>)], calls: &[&ToolCall]) -> Option<ThinkingSignature> {
+    let mut signatures: Vec<Option<ThinkingSignature>> =
+        thinking.iter().map(|(_, signature)| decode_thinking_signature(*signature)).collect();
+    if let Some(details) =
+        signatures.iter_mut().find(|signature| matches!(signature, Some(ThinkingSignature::Details(_))))
+    {
+        return details.take();
+    }
+    let legacy: Vec<Value> =
+        calls.iter().filter_map(|call| parse_legacy_encrypted_detail(call.thought_signature.as_deref())).collect();
+    if !legacy.is_empty() {
+        return Some(ThinkingSignature::Details(legacy));
+    }
+    if let Some(opaque) =
+        signatures.iter_mut().rev().find(|signature| matches!(signature, Some(ThinkingSignature::Opaque { .. })))
+    {
+        return opaque.take();
+    }
+    let first_with_text = thinking.iter().position(|(text, _)| !text.trim().is_empty())?;
+    signatures[first_with_text].take().filter(|signature| matches!(signature, ThinkingSignature::Field(_)))
 }
 
 /// Anthropic-style markers: the first instruction message, the last tool, and the last

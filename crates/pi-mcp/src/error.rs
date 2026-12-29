@@ -35,6 +35,12 @@ pub enum McpError {
     Network(String),
     #[error(transparent)]
     OAuth(#[from] OAuthError),
+    /// `connect` failed after the server rejected `initialize`: `server/discover` on the same connection
+    /// failed too. Some stdio servers that only speak the stateless revision exit after rejecting
+    /// `initialize`, or refuse it on a process that saw `initialize`; a new process connected with
+    /// `protocol: "2026-07-28"` may still work.
+    #[error("{message}")]
+    InitializeRejected { message: String, rejection: Box<McpError>, discover_error: Box<McpError> },
     #[error("{0}")]
     Other(String),
 }
@@ -132,6 +138,10 @@ pub enum OAuthError {
     /// The user cancelled the sign-in, or it did not finish in time.
     #[error("Sign-in cancelled")]
     Cancelled,
+    /// From `McpOAuthServerStore::refresh_lock` when another process holds the refresh lock for the whole
+    /// wait. `start_mcp_sign_in` then skips the refresh and goes to the browser step.
+    #[error("Another process is refreshing the MCP server's tokens")]
+    RefreshLockBusy,
     #[error("{0}")]
     Other(String),
 }

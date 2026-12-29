@@ -122,7 +122,16 @@ pub(super) fn convert_tools(
             && resolve_json_schema_strict_sampling(tool, format.strict_tools, Some(&strict_unsupported))? == Some(true);
         let parameters = json_schema_tool_parameters(tool, strict);
         let name = if format.oauth { to_claude_code_name(&tool.name) } else { tool.name.clone() };
-        let mut input_schema = if strict { parameters.as_object().cloned().unwrap_or_default() } else { Map::new() };
+        let mut input_schema = if strict {
+            parameters.as_object().cloned().unwrap_or_default()
+        } else {
+            // Keep the dialect (Draft 7 tuple items need it), the targets of local references and whether extra
+            // arguments are allowed. Anthropic rejects root anyOf/oneOf/allOf.
+            ["$schema", "additionalProperties", "$defs", "definitions"]
+                .into_iter()
+                .filter_map(|key| parameters.get(key).map(|value| (key.to_owned(), value.clone())))
+                .collect::<Map<_, _>>()
+        };
         input_schema.insert("type".into(), json!("object"));
         input_schema.insert("properties".into(), parameters.get("properties").cloned().unwrap_or_else(|| json!({})));
         input_schema.insert("required".into(), parameters.get("required").cloned().unwrap_or_else(|| json!([])));

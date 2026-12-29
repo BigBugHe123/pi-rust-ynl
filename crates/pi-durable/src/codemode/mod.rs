@@ -25,7 +25,9 @@ use pi_codemode::{
 };
 use serde_json::{Value, json};
 
-pub use describe::{CodemodeNamespace, DEFAULT_CODEMODE_INLINE_BUDGET, codemode_description, codemode_section};
+pub use describe::{
+    CodemodeNamespace, DEFAULT_CODEMODE_INLINE_BUDGET, codemode_description, codemode_section, discovery_catalog,
+};
 pub use details::{CodemodeNestedCall, CodemodeNestedCallStatus, CodemodeToolDetails};
 pub use docs::{
     CODEMODE_JOURNAL_DOC, CODEMODE_RUN_DOC, CODEMODE_STORE_DOC, CodemodeStart, DeclaredGlobal, DeclaredNamespace,
@@ -36,13 +38,15 @@ pub use models::{
 };
 
 use crate::errors::{DurableError, DurableResult};
+use crate::harness::tool::{ToolHookCall, ToolHooks, tool_task};
 use crate::harness::{
-    Extension, ToolCaller, ToolExecutionApi, ToolOutputLimits, ToolRegistration, ToolReplay, define_tool, section,
+    Extension, HookApi, ToolCaller, ToolExecutionApi, ToolExecutionResult, ToolOutputLimits, ToolRegistration,
+    ToolReplay, define_tool, hook, section,
 };
 
 /// Version of everything in this module that turns stored results into what a script sees: result mapping, globals,
 /// start data. Bump it when that changes, so a call started before an upgrade is not replayed by different code.
-pub const CODEMODE_MODULE_VERSION: u32 = 2;
+pub const CODEMODE_MODULE_VERSION: u32 = 3;
 
 pub const CODEMODE_TOOL_NAME: &str = "codemode";
 
@@ -99,9 +103,10 @@ impl std::fmt::Debug for CodemodeGlobal {
 pub struct CodemodeToolOptions {
     /// Runs the scripts, usually a [`CodemodeSandbox`].
     pub sandbox: Arc<dyn CodemodeSandboxBase>,
-    /// Groups of tools by name prefix, such as MCP servers, for the `codemode` section and tool search.
+    /// Groups of tools by name prefix, such as MCP servers, for the `codemode` section and tool search, before the
+    /// namespaces extensions declare (`Extension::namespaces`).
     pub namespaces: Vec<CodemodeNamespace>,
-    /// Estimated tokens the tool declarations in the `codemode` section may use. Default 3000.
+    /// Estimated tokens the tool declarations in the `codemode` section may use. Default 0: namespaces and names only.
     pub inline_budget: Option<usize>,
     /// Gives scripts `models.*`: the model catalog, classifiers, and image generation. `None`: no `models`.
     pub models: Option<Arc<dyn CodemodeModels>>,
@@ -161,12 +166,57 @@ pub fn create_codemode_extension(options: CodemodeToolOptions) -> Extension {
         extension = extension.tool(tool);
     }
     let render = move |input: crate::harness::PromptInput, _| {
-        // Deferred tools are found with `searchTools()`, as the coding agent leaves them out too.
+        // Deferred tools are found with `api()`, also once `tool_search` offered them, so loading one leaves the
+        // section as it was; the tools the model is offered it knows already, but for what they resolve to in scripts.
         let listed =
             |tool: &&Arc<ToolRegistration>| !tool.name().starts_with(CODEMODE_INTERNAL_PREFIX) && !tool.deferred;
         let callable: Vec<Arc<ToolRegistration>> = input.agent.callable.iter().filter(listed).cloned().collect();
+        let is_offered =
+            |tool: &Arc<ToolRegistration>| input.agent.tools.iter().any(|offered| offered.name() == tool.name());
+        let (offered, tools): (Vec<_>, Vec<_>) = callable.into_iter().partition(is_offered);
         let budget = budget.unwrap_or(DEFAULT_CODEMODE_INLINE_BUDGET);
-        std::future::ready(Ok(codemode_section(&callable, &namespaces, budget)))
+        std::future::ready(Ok(codemode_section(&tools, &namespaces, &input.agent.extensions, budget, &offered)))
     };
-    extension.section(section("codemode", render, None))
+    let hint = ToolHooks { before_tool: None, after_tool: Some(Arc::new(script_only_hint)) };
+    extension.hook(hook(&tool_task(), hint)).section(section("codemode", render, None))
+}
+
+/// A model-issued call of a tool only scripts may call fails `tool_unavailable` with the bare "Tool X is not
+/// available": models call such tools directly, since the `codemode` section names them, and without saying where the
+/// tool is the model retries blind. Its diagnostic says to call it from a script, while the model is offered code mode
+/// and not the tool (a tool installed during the run is offered by the next request).
+fn script_only_hint(
+    (call, result): (ToolHookCall, ToolExecutionResult),
+    api: HookApi,
+    context: Context,
+) -> BoxFuture<'static, DurableResult<Option<ToolExecutionResult>>> {
+    Box::pin(async move {
+        let name = &call.call.name;
+        if call.parent.is_some() || name.starts_with(CODEMODE_INTERNAL_PREFIX) {
+            return Ok(None);
+        }
+        // A result rebuilt from the call's slot ends with the Harness's own diagnostic.
+        let diagnostics = result.diagnostics.as_deref().unwrap_or_default();
+        let Some(index) =
+            diagnostics.iter().rposition(|diagnostic| diagnostic.code.as_deref() == Some("tool_unavailable"))
+        else {
+            return Ok(None);
+        };
+        // In an abort handler the agent may not resolve; the result then stays as it is.
+        let Ok(agent) = api.agent(&context).await else { return Ok(None) };
+        let names =
+            |tools: &[Arc<ToolRegistration>]| tools.iter().map(|tool| tool.name().to_string()).collect::<Vec<_>>();
+        let offered = names(&agent.tools);
+        if !offered.iter().any(|tool| tool == CODEMODE_TOOL_NAME) {
+            return Ok(None);
+        }
+        let Some(message) = pi_codemode::direct_call_error(name, &offered, &names(&agent.callable)) else {
+            return Ok(None);
+        };
+        let mut result = result;
+        if let Some(diagnostics) = &mut result.diagnostics {
+            diagnostics[index].message = message;
+        }
+        Ok(Some(result))
+    })
 }
